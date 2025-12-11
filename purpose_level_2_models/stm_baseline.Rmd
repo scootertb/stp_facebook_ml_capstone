@@ -1,0 +1,295 @@
+---
+title: "stm_baseline"
+output: html_document
+date: "2024-10-09"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(readxl)
+library(tidymodels)
+library(textrecipes)
+library(discrim)
+library(vip)
+library(themis)
+
+
+```
+
+
+# Setup Parallel Processing
+```{r}
+cl <- parallel::makePSOCKcluster(parallel::detectCores(logical = FALSE))
+doParallel::registerDoParallel(cl)
+
+```
+
+
+# Read in Data
+```{r}
+df <- read_excel("data/STP_Facebook_Scrape_MachineLearning_TrainingPosts.xlsx") %>%
+  janitor::clean_names()
+
+df <- df %>%
+  select(original_number_for_this_post, random_number_for_this_post, message_and_link, original_prong_1_purpose, likes, comments, shares) %>%
+  rename(orig_num = original_number_for_this_post,
+         rand_num = random_number_for_this_post,
+         full_post = message_and_link,
+         purpose = original_prong_1_purpose)
+
+
+df <- df %>%
+  mutate(link_presence = ifelse(str_detect(full_post, "http[s]*:\\S+"), "1", "0"),
+         character_count = nchar(full_post))
+
+simple_df <- df %>%
+  mutate(purpose_simple = case_when(
+    str_detect(purpose, "[Ss]hare") ~ "Share",
+    str_detect(purpose, "[Rr]equest") ~ "Request"))
+
+df_2class <- simple_df %>%
+  filter(!is.na(purpose_simple)) %>%
+  mutate(purpose_simple = factor(purpose_simple, levels = c("Share", "Request")))
+
+df_multi <- df %>%
+  filter(!str_detect(purpose, "Uncodable")) %>%
+  mutate(purpose = factor(purpose, levels = c("Shares advice", "Shares event information", "Shares materials", "Shares personal information", "Shares professional information", "Shares research", "Shares STP-specific information", "Requests materials", "Requests advice", "Requests collaboration", "Requests research", "Requests commiseration")))
+
+```
+
+# Testing Binary Perf
+```{r}
+# Setting seed for reproducibility
+set.seed(12345)
+
+# Assigning data splits
+binary_trn <- df_2class
+
+# Creating 90-10 validation folds for hypertuning parameters
+binary_folds <- vfold_cv(binary_trn)
+
+performance_binary <- tibble(model = character(),
+                      trn_acc = numeric(),
+                      trn_roc = numeric(),
+                      trn_f = numeric())
+
+glm_grid <- grid_regular(penalty(range = c(-4, 4)),
+                          mixture(range = c(0, 1)),
+                          levels = c(penalty = 20, mixture = 6))
+
+glm_tune_spec <- logistic_reg(penalty = tune(), mixture = tune()) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+
+
+# Fitting recipe for lasso model, with tuning on max tokens used and includes unigrams and bigrams
+binary_rec <-
+  recipe(purpose_simple ~ likes + comments + shares + link_presence + character_count, data = binary_trn) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_normalize(all_predictors())
+
+# Setting model with tuning on penalty (loss/cost function) and mixture (elastic net, shrinking coefficients that negatively affect model)
+
+tune_wf_binary <- workflow() %>%
+  add_recipe(binary_rec) %>%
+  add_model(glm_tune_spec)
+
+tune_rs_binary <- tune_grid(
+  tune_wf_binary,
+  binary_folds,
+  grid = glm_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(tune_rs_binary) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture"
+  )
+
+glm_binary <- tune_rs_binary %>%
+  select_by_pct_loss(metric = "f_meas", -penalty)
+
+(performance_binary <- performance_binary %>%
+  bind_rows(tibble(model = "glm_binary",
+                   trn_acc = (show_best(tune_rs_binary, metric = "accuracy", n = 100) %>% filter(.config == glm_binary$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs_binary, metric = "roc_auc", n = 100) %>% filter(.config == glm_binary$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(tune_rs_binary, metric = "f_meas", n = 100) %>% filter(.config == glm_binary$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+```{r}
+# Setting seed for reproducibility
+set.seed(12345)
+
+# Assigning data splits
+binary_trn <- df_2class
+
+# Creating 90-10 validation folds for hypertuning parameters
+binary_folds <- vfold_cv(binary_trn)
+
+performance_binary <- tibble(model = character(),
+                      trn_acc = numeric(),
+                      trn_roc = numeric(),
+                      trn_f = numeric())
+
+rf_grid <- expand_grid(trees = c(500, 1000, 1500),
+                            mtry = c(10, 20, 30))
+
+
+rf_spec <- rand_forest(trees = tune(), mtry = tune()) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("classification")
+
+# Fitting recipe for lasso model, with tuning on max tokens used and includes unigrams and bigrams
+binary_rec <-
+  recipe(purpose_simple ~ likes + comments + shares + link_presence + character_count, data = binary_trn) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_normalize(all_predictors())
+
+# Setting model with tuning on penalty (loss/cost function) and mixture (elastic net, shrinking coefficients that negatively affect model)
+
+tune_wf_binary <- workflow() %>%
+  add_recipe(binary_rec) %>%
+  add_model(rf_spec)
+
+tune_rs_binary <- tune_grid(
+  tune_wf_binary,
+  binary_folds,
+  grid = rf_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(tune_rs_binary) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture"
+  )
+
+rf_binary <- tune_rs_binary %>%
+  select_by_pct_loss(metric = "f_meas", -mtry)
+
+(performance_binary <- performance_binary %>%
+  bind_rows(tibble(model = "glm_binary",
+                   trn_acc = (show_best(tune_rs_binary, metric = "accuracy", n = 100) %>% filter(.config == rf_binary$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs_binary, metric = "roc_auc", n = 100) %>% filter(.config == rf_binary$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(tune_rs_binary, metric = "f_meas", n = 100) %>% filter(.config == rf_binary$.config) %>% pull(as.numeric(mean)))))
+)
+
+rf_binary
+
+
+```
+
+
+
+
+# Testing Multi Perf
+```{r}
+# Setting seed for reproducibility
+set.seed(12345)
+
+# Initalizing 80/20 training-testing split
+multi_split <- initial_split(df_multi, prop = 4/5, strata = purpose)
+
+# Assigning data splits
+multi_trn <- training(multi_split)
+
+multi_test <- testing(multi_split)
+
+# Creating 90-10 validation folds for hypertuning parameters
+multi_folds <- vfold_cv(multi_trn)
+
+performance_multi <- tibble(model = character(),
+                      trn_acc = numeric(),
+                      trn_roc = numeric(),
+                      trn_f = numeric())
+
+# Fitting recipe for lasso model, with tuning on max tokens used and includes unigrams and bigrams
+multi_rec <-
+  recipe(purpose ~ likes + comments + shares + link_presence + character_count, data = multi_trn) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_normalize(all_predictors())
+
+
+glm_tune_spec <- multinom_reg(penalty = tune(), mixture = tune()) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+
+
+# Setting model with tuning on penalty (loss/cost function) and mixture (elastic net, shrinking coefficients that negatively affect model)
+
+tune_wf_multi <- workflow() %>%
+  add_recipe(multi_rec) %>%
+  add_model(glm_tune_spec)
+
+tune_rs_multi <- tune_grid(
+  tune_wf_multi,
+  multi_folds,
+  grid = glm_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(tune_rs_multi) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture"
+  )
+
+glm_multi <- tune_rs_multi %>%
+  select_by_pct_loss(metric = "f_meas", -penalty)
+
+(performance_multi <- performance_multi %>%
+  bind_rows(tibble(model = "glm_multi",
+                   trn_acc = (show_best(tune_rs_multi, metric = "accuracy", n = 100) %>% filter(.config == glm_multi$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs_multi, metric = "roc_auc", n = 100) %>% filter(.config == glm_multi$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(tune_rs_multi, metric = "f_meas", n = 100) %>% filter(.config == glm_multi$.config) %>% pull(as.numeric(mean)))))
+)
+
+
+```
+
+
+
+
+
+```{r}
+
+t <- read_excel("data/STP_Facebook_Scrape_MachineLearning_TrainingPosts.xlsx") %>%
+  janitor::clean_names()
+
+
+table(t$original_prong_2_discipline)
+
+table(t$original_prong_1_purpose)
+
+t <- t %>%
+  mutate(purpose_simple = case_when(
+    str_detect(original_prong_1_purpose, "[Ss]hare") ~ "Share",
+    str_detect(original_prong_1_purpose, "[Rr]equest") ~ "Request"))
+
+share_t <- t %>% filter(purpose_simple == "Share")
+
+req_t <- t %>% filter(purpose_simple == "Request")
+
+table(share_t$original_prong_1_purpose)
+
+table(req_t$original_prong_1_purpose)
+
+table(t$original_prong_3_identity_of_poster)
+```
+
+
+
+
+

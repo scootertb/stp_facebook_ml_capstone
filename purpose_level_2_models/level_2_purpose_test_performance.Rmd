@@ -1,0 +1,647 @@
+---
+title: "level_2_purpose_test_performance"
+output: html_document
+date: "2024-11-19"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(readxl)
+library(tidyverse)
+library(stringr)
+library(quanteda)
+library(stm)
+library(tm)
+library(tidymodels)
+library(yardstick)
+library(caret)
+library(factoextra)
+library(kknn)
+library(factoextra)
+library(plotly)
+
+```
+
+# Setup Parallel Processing
+```{r}
+cl <- parallel::makePSOCKcluster(parallel::detectCores(logical = FALSE))
+doParallel::registerDoParallel(cl)
+
+```
+
+# Reading in Data
+```{r}
+purpose_trn <- read_excel("data/STP_Facebook_Scrape_MachineLearning_RandomlySelectedPosts.xlsx", sheet = "INCLUDED POSTS RANDOM ORDER") %>%
+  janitor::clean_names() %>%
+  filter(!is.na(message)) %>%
+  select(original_number_for_this_post, message, post_created_date, type, likes, comments, shares) %>%
+  rename(orig_num = original_number_for_this_post)
+
+purpose_trn <- purpose_trn %>%
+  mutate(link_presence = ifelse(str_detect(message, "http[s]*:\\S+"), "1", "0"),
+         character_count = nchar(message))
+
+purpose_test <- read_excel("data/STP_Facebook_Scrape_MachineLearning_ManualCoding_1000TestPosts.xlsx") %>%
+  janitor::clean_names() %>%
+  select(original_number_for_this_post, message, post_created_date, prong_1_purpose, post_created_date, type, likes, comments, shares) %>%
+  rename(orig_num = original_number_for_this_post,
+         purpose = prong_1_purpose) %>%
+  filter(!str_detect(purpose, "Uncodable")) %>%
+  mutate(link_presence = ifelse(str_detect(message, "http[s]*:\\S+"), "1", "0"),
+         character_count = nchar(message))
+
+sum(is.na(purpose_test$purpose))
+
+# Since it seems our trained data set is pulled from the full set, we are basically adding it back here. Also doing a little bit of filtering since some posts cause issues when binding test predictions
+purpose_trn <- purpose_test %>% select(!purpose) %>% rbind(purpose_trn) %>% filter(nchar(message) > 5 & orig_num != 7009 & orig_num != 9216)
+
+# Here we are creating a simplified df that simplifiies purpose into a binary split of Request vs. Share
+purpose_test <- purpose_test %>%
+  mutate(purpose_simple = case_when(
+    str_detect(purpose, "[Ss]hare") ~ "Share",
+    str_detect(purpose, "[Rr]equest") ~ "Request"))
+
+purpose_test <- purpose_test %>% mutate(purpose_simple = factor(purpose_simple, levels = c("Share", "Request")))
+
+sum(is.na(purpose_test$purpose_simple))
+
+purpose_test <- purpose_test %>%
+  filter(!str_detect(purpose, "Uncodable")) %>%
+  mutate(purpose = factor(purpose, levels = c("Shares advice", "Shares event information", "Shares materials", "Shares personal information", "Shares professional information", "Shares research", "Shares STP-specific information", "Requests materials", "Requests advice", "Requests collaboration", "Requests research", "Requests commiseration")))
+
+purpose_trn <- purpose_trn %>%
+  mutate(year = str_extract(purpose_trn$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 1),
+         month = str_extract(purpose_trn$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 2),
+         day = str_extract(purpose_trn$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 3),
+         link_presence = ifelse(str_detect(message, "http[s]*:\\S+"), "1", "0"),
+         character_count = nchar(message))
+
+sum(is.na(purpose_test$purpose))
+```
+# Training data for Baseline
+```{r}
+df <- read_excel("data/STP_Facebook_Scrape_MachineLearning_TrainingPosts.xlsx") %>%
+  janitor::clean_names()
+
+df <- df %>%
+  select(original_number_for_this_post, random_number_for_this_post, message_and_link, original_prong_1_purpose, likes, comments, shares) %>%
+  rename(orig_num = original_number_for_this_post,
+         rand_num = random_number_for_this_post,
+         full_post = message_and_link,
+         purpose = original_prong_1_purpose)
+
+
+df <- df %>%
+  mutate(link_presence = ifelse(str_detect(full_post, "http[s]*:\\S+"), "1", "0"),
+         character_count = nchar(full_post))
+
+simple_df <- df %>%
+  mutate(purpose_simple = case_when(
+    str_detect(purpose, "[Ss]hare") ~ "Share",
+    str_detect(purpose, "[Rr]equest") ~ "Request"))
+
+df_2class <- simple_df %>%
+  filter(!is.na(purpose_simple)) %>%
+  mutate(purpose_simple = factor(purpose_simple, levels = c("Share", "Request")))
+```
+
+
+
+# Setting up performance tracking
+```{r}
+# Setting up empty tibble to asses performance across folds for cross-validation
+performance <- tibble(model = character(),
+                      test_acc = numeric(),
+                      test_roc = numeric(),
+                      test_f = numeric())
+
+# Setting seed for reproducibility
+set.seed(12345)
+
+```
+
+
+
+# Setup for DFMs
+```{r}
+# Tokenizing our posts
+full_tokens <- purpose_trn$message %>%
+  tokens(what = "word",
+         remove_punct = TRUE,
+         remove_numbers = TRUE) %>%
+  tokens_tolower() %>%
+  tokens_remove(stopwords("english"))
+
+# Converting this tokens to document-feature matrix
+dfm <- dfm(full_tokens)
+
+topfeatures(dfm, n = 20, scheme = "docfreq")
+
+# Since the stm package has a hard time with handling a quanteda dfm, we must convert it to an stm friendly dfm 
+dfm_stm <- convert(dfm, to = "stm")
+
+```
+
+# Baseline (Only Meta Data) Performance
+
+```{r}
+baseline_spec <- rand_forest(trees = 500, mtry = 30) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("classification")
+
+# Fitting recipe for lasso model, with tuning on max tokens used and includes unigrams and bigrams
+baseline_rec <-
+  recipe(purpose_simple ~ likes + comments + shares + link_presence + character_count, data = df_2class) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_normalize(all_predictors())
+
+baseline_wf <- workflow() %>%
+  add_recipe(baseline_rec) %>%
+  add_model(baseline_spec)
+
+baseline_fit <- fit(baseline_wf, data = df_2class)
+
+results_test <- bind_cols(purpose_test, predict(baseline_fit, purpose_test), predict(baseline_fit, purpose_test, type = "prob")$.pred_Share) %>% rename(prob = ...13)
+
+(performance <- performance %>%
+    bind_rows(tibble(model = "binary_meta_baseline",
+                     test_acc = as.numeric(accuracy(results_test, truth = purpose_simple, estimate = .pred_class)$.estimate),
+                     test_roc = as.numeric(roc_auc(results_test, prob, truth = purpose_simple)$.estimate),
+                     test_f = as.numeric(f_meas(results_test, truth = purpose_simple, estimate = .pred_class)$.estimate, estimator = "macro_weighted")))
+)
+
+# Assuming 'performance' is your tibble, first reshape it
+performance_long <- performance %>%
+  pivot_longer(cols = c(test_acc, test_f), 
+               names_to = "metric", 
+               values_to = "value")
+
+# Create the bar plot
+ggplot(performance_long, aes(x = metric, y = value, fill = metric)) +
+  geom_bar(stat = "identity") +
+  geom_text(aes(label = round(value, 2)),  # Add the value inside the bars, rounded to 2 decimal places
+            vjust = 5,  # Adjust the vertical positioning of the text inside the bars
+            size = 5) +    # Adjust the text size as needed
+  labs(title = "Binary Performance on only Meta data", 
+       x = "Metric", 
+       y = "Performance") +
+  scale_x_discrete(labels = c("test_acc" = "Accuracy", "test_f" = "F1 Score")) +  # Change axis labels
+  scale_fill_manual(values = c(test_acc = "#eb5600", test_f = "#1a9988"),  # Customize bar colors if desired
+                    labels = c("Accuracy", "F1 Score")) +  # Change legend labels
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5),  # Center the title
+    axis.title.x = element_text(size = 12),  # Optionally adjust axis title size
+    axis.title.y = element_text(size = 12),  # Optionally adjust axis title size
+    legend.title = element_blank()  # Remove the legend title (optional)
+  )
+  
+```
+
+
+
+
+# Best Binary STM model
+Model configurations taken from 'purpose_stm_meta_binary.rmd'
+```{r}
+
+binary_stm <- stm(documents = dfm_stm$documents,
+                                vocab = dfm_stm$vocab,
+                                K = 4, 
+                                prevalence = ~ year + month + likes + shares + comments + type + link_presence + character_count,
+                                data = purpose_trn,
+                                verbose = FALSE)
+
+
+# Setting the number of clusters we want to find. 2 here since we are interested in binary grouping
+K_means_binary <- 2
+
+# Get topic proportions
+topic_proportions <- binary_stm$theta
+  
+# Convert to data frame
+topic_df <- as.data.frame(topic_proportions)
+  
+# Run K-means clustering and assign back into the list
+k_means_result_binary <- kmeans(topic_df, centers = K_means_binary)
+    
+
+# This process of doing PCA is a little bit unnecessary given our Binary clustering, but it's still good to do for visualization purposes.
+# Run PCA
+pca_result <- prcomp(topic_df, center = TRUE, scale. = TRUE)
+
+# Prepare PCA data
+pca_data <- as.data.frame(pca_result$x[, 1:2])  # First two PCs
+
+# Adding cluster info to our pca_data
+pca_data$cluster <- factor(k_means_result_binary$cluster)
+
+  
+# Using the fviz package, we will visualize our pca generated variables against our clusters formed. This will ideally give us a clearer look if there is decent seperation of the topics  
+cluster_visualizations_binary <- fviz_cluster(k_means_result_binary, data = pca_data[, 1:2], 
+           geom = "point", 
+           ellipse.type = "convex", 
+           ggtheme = theme_minimal()) +
+labs(title = "Request vs. Share Binary Clustering",
+     x = "Principal Component 1",
+     y = "Principal Component 2") +
+  theme(
+    plot.title = element_text(hjust = 0.5),  # Center the title
+    axis.title.x = element_text(size = 12),  # Optionally adjust axis title size
+    axis.title.y = element_text(size = 12),  # Optionally adjust axis title size
+  )
+  
+
+cluster_visualizations_binary
+
+pca_data_3d <- as.data.frame(pca_result$x[, 1:3])
+
+pca_data_3d$cluster <- factor(k_means_result_binary$cluster)
+
+fig <- plot_ly(pca_data_3d, 
+               x = ~PC1, y = ~PC2, z = ~PC3, 
+               color = ~cluster, 
+               colors = c("#F8766D", "#00BFC4"), # Customize colors as needed
+               type = 'scatter3d', 
+               mode = 'markers',
+               marker = list(size = 5)) %>%
+  layout(title = "3D Binary Clustering",
+         scene = list(xaxis = list(title = 'Principal Component 1'),
+                      yaxis = list(title = 'Principal Component 2'),
+                      zaxis = list(title = 'Principal Component 3')),
+         legend = list(title = list(text = "Cluster Assignment")))
+
+# Show the plot
+fig
+
+
+```
+
+
+## KNN for assessment
+
+```{r}
+
+topic_df$cluster <- k_means_result_binary$cluster
+
+topics_df <- cbind(orig_num = purpose_trn$orig_num, topic_df) %>% select(orig_num, cluster)
+
+cluster_temp_label_df <- left_join(purpose_test, topics_df, by = "orig_num") %>% select(purpose_simple, orig_num, cluster)
+
+cluster_temp_label_df <- cluster_temp_label_df[duplicated(cluster_temp_label_df),]
+
+# Setting seed for reproducibility
+set.seed(12345)
+
+knn_tune_spec <- nearest_neighbor(neighbors = 17) %>%
+  set_mode("classification") %>%
+  set_engine("kknn")
+
+binary_knn_rec <- recipe(purpose_simple ~ cluster, data = cluster_temp_label_df) %>%
+  step_scale(cluster)
+
+binary_knn_wf <- workflow() %>%
+  add_recipe(binary_knn_rec) %>%
+  add_model(knn_tune_spec)
+
+binary_fit_best <- fit(binary_knn_wf, data = cluster_temp_label_df)
+
+results_test <- bind_cols(cluster_temp_label_df, predict(binary_fit_best, cluster_temp_label_df), predict(binary_fit_best, cluster_temp_label_df, type = "prob")$.pred_Share) %>% rename(prob = ...5)
+
+(performance <- performance %>%
+    bind_rows(tibble(model = "binary_purpose_meta",
+                     test_acc = as.numeric(accuracy(results_test, truth = purpose_simple, estimate = .pred_class)$.estimate),
+                     test_roc = as.numeric(roc_auc(results_test, prob, truth = purpose_simple)$.estimate),
+                     test_f = as.numeric(f_meas(results_test, truth = purpose_simple, estimate = .pred_class)$.estimate, estimator = "macro_weighted")))
+)
+
+
+
+```
+
+# Best multi class STM model
+Model specifications come from 'supplement_stm_embeddings_multi.rmd'.
+
+## Reading in binary predictions
+Our best binary predictions came from LLM models, so we going to use that for our binary feedforward
+
+```{r}
+df_predictions <- read.csv("data/binary_feedforward_predictions.csv")
+
+purpose_simple_trn <- left_join(purpose_trn, df_predictions, by = "orig_num") %>% select(!X)
+
+share_trn <- purpose_simple_trn %>%
+  filter(purpose_simple == "Share")
+
+request_trn <- purpose_simple_trn %>%
+  filter(purpose_simple == "Request")
+
+share_test <- purpose_test %>%
+  filter(purpose_simple == "Share") %>%
+  mutate(purpose = factor(purpose, levels = c("Shares advice", "Shares event information", "Shares materials", "Shares personal information", "Shares professional information", "Shares research", "Shares STP-specific information")))
+
+request_test <- purpose_test %>%
+  filter(purpose_simple == "Request") %>%
+  mutate(purpose = factor(purpose, levels = c("Requests materials", "Requests advice", "Requests collaboration", "Requests research", "Requests commiseration")))
+
+sum(is.na(request_test$purpose))
+
+sum(is.na(share_test$purpose))
+```
+
+
+## Creating STM models and visualizations
+### Request
+
+```{r}
+request_tokens <- request_trn$message %>%
+  tokens(what = "word",
+         remove_punct = TRUE,
+         remove_numbers = TRUE) %>%
+  tokens_tolower() %>%
+  tokens_remove(stopwords("english"))
+
+dfm_request <- dfm(request_tokens)
+
+topfeatures(dfm_request, n = 20, scheme = "docfreq")
+
+dfm_request_stm <- convert(dfm_request, to = "stm")
+
+request_stm <- stm(documents = dfm_request_stm$documents,
+                                vocab = dfm_request_stm$vocab,
+                                K = 10,
+                                prevalence = ~ type + month + year + day + character_count + link_presence,
+                                data = request_trn,
+                                verbose = FALSE)
+
+# Setting seed for reproducibility
+set.seed(12345)
+
+# Setting the number of clusters we want to find. 2 here since we are interested in binary grouping
+K_means_request <- 5
+
+# Get topic proportions
+topic_proportions <- request_stm$theta
+  
+# Convert to data frame
+topic_df <- as.data.frame(topic_proportions)
+  
+# Run K-means clustering and assign back into the list
+k_means_result_request <- kmeans(topic_df, centers = K_means_request)
+    
+
+# This process of doing PCA is a little bit unnecessary given our Binary clustering, but it's still good to do for visualization purposes.
+# Run PCA
+pca_result <- prcomp(topic_df, center = TRUE, scale. = TRUE)
+
+# Prepare PCA data
+pca_data <- as.data.frame(pca_result$x[, 1:2])  # First two PCs
+
+# Adding cluster info to our pca_data
+pca_data$cluster <- factor(k_means_result_request$cluster)
+
+request_colors = c("#1f77b4", "#ff7f0e", "#2ca02c","#d62728", "#9467bd")
+  
+# Using the fviz package, we will visualize our pca generated variables against our clusters formed. This will ideally give us a clearer look if there is decent seperation of the topics  
+cluster_visualizations_request <- fviz_cluster(k_means_result_request, data = pca_data[, 1:2], 
+           geom = "point", 
+           ellipse.type = "convex", 
+           ggtheme = theme_minimal()) +
+  scale_color_manual(values = request_colors) +
+  labs(title = "Request Multi Clustering",
+     x = "Principal Component 1",
+     y = "Principal Component 2") +
+  theme(
+    plot.title = element_text(hjust = 0.5),  # Center the title
+    axis.title.x = element_text(size = 12),  # Optionally adjust axis title size
+    axis.title.y = element_text(size = 12),  # Optionally adjust axis title size
+  )
+  
+
+cluster_visualizations_request
+
+pca_data_3d <- as.data.frame(pca_result$x[, 1:3])
+
+pca_data_3d$cluster <- factor(k_means_result_request$cluster)
+
+fig <- plot_ly(pca_data_3d, 
+               x = ~PC1, y = ~PC2, z = ~PC3, 
+               color = ~cluster, 
+               colors = request_colors, # Customize colors as needed
+               type = 'scatter3d', 
+               mode = 'markers',
+               marker = list(size = 5)) %>%
+  layout(title = "3D Request Clustering",
+         scene = list(xaxis = list(title = 'Principal Component 1'),
+                      yaxis = list(title = 'Principal Component 2'),
+                      zaxis = list(title = 'Principal Component 3')),
+         legend = list(title = list(text = "Cluster Assignment")))
+
+# Show the plot
+fig
+
+```
+
+### Embedding model
+```{r}
+
+request_tune_spec <- multinom_reg(penalty = 0.2335721, mixture = 0) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+set.seed(12345)
+
+# Convert to data frame
+topic_df <- as.data.frame(request_stm$theta)
+  
+# Run PCA
+pca_result <- prcomp(topic_df, center = TRUE, scale. = TRUE)
+
+# Prepare PCA data
+pca_data <- as.data.frame(pca_result$x[, 1:5])  # Five PCs
+
+k_mean <- kmeans(topic_df, centers = K_means_request)
+  
+pca_data$cluster <- k_mean$cluster  # Add cluster info
+
+pca_data <- cbind(orig_num = request_trn$orig_num, pca_data)
+    
+cluster_temp_label_df <- left_join(request_test, pca_data, by = "orig_num") %>% filter(!is.na(cluster))
+
+cluster_temp_label_df <- cluster_temp_label_df[duplicated(cluster_temp_label_df),]
+
+request_rec <- recipe(purpose ~ PC1 + PC2 + PC3 + PC4 + PC5 + cluster, data = cluster_temp_label_df) %>%
+#  step_impute_median(cluster) %>%
+  step_normalize(all_predictors())
+  
+request_wf <- workflow() %>%
+  add_recipe(request_rec) %>%
+  add_model(request_tune_spec)
+
+request_fit <- fit(request_wf, data = cluster_temp_label_df)
+
+results_test <- bind_cols(cluster_temp_label_df, predict(request_fit, cluster_temp_label_df), predict(request_fit, cluster_temp_label_df, type = "prob")) %>%
+  mutate(purpose = factor(purpose, c("Requests materials", "Requests advice", "Requests collaboration", "Requests research", "Requests commiseration"))) %>%
+  filter(!is.na(purpose)) %>%
+  janitor::clean_names()
+
+
+(performance <- performance %>%
+    bind_rows(tibble(model = "multi_request_purpose",
+                     test_acc = as.numeric(accuracy(results_test, truth = purpose, estimate = pred_class)$.estimate),
+                     test_roc = as.numeric(roc_auc(results_test, pred_requests_materials:pred_requests_commiseration, truth = purpose)$.estimate),
+                     test_f = as.numeric(f_meas(results_test, truth = purpose, estimate = pred_class)$.estimate, estimator = "macro_weighted")))
+)
+
+
+```
+
+### Share
+```{r}
+share_tokens <- share_trn$message %>%
+  tokens(what = "word",
+         remove_punct = TRUE,
+         remove_numbers = TRUE) %>%
+  tokens_tolower() %>%
+  tokens_remove(stopwords("english"))
+
+dfm_share <- dfm(share_tokens)
+
+topfeatures(dfm_share, n = 20, scheme = "docfreq")
+
+dfm_share_stm <- convert(dfm_share, to = "stm")
+
+share_stm <- stm(documents = dfm_share_stm$documents,
+                                vocab = dfm_share_stm$vocab,
+                                K = 28, 
+                                prevalence = ~ type + month + year + day + character_count + link_presence,
+                                data = share_trn,
+                                verbose = FALSE)
+
+# Setting seed for reproducibility
+set.seed(12345)
+
+# Setting the number of clusters we want to find. 2 here since we are interested in binary grouping
+K_means_share <- 7
+
+# Get topic proportions
+topic_proportions <- share_stm$theta
+  
+# Convert to data frame
+topic_df <- as.data.frame(topic_proportions)
+  
+# Run K-means clustering and assign back into the list
+k_means_result_share <- kmeans(topic_df, centers = K_means_share)
+    
+
+
+# This process of doing PCA is a little bit unnecessary given our Binary clustering, but it's still good to do for visualization purposes.
+# Run PCA
+pca_result <- prcomp(topic_df, center = TRUE, scale. = TRUE)
+
+# Prepare PCA data
+pca_data <- as.data.frame(pca_result$x[, 1:2])  # First two PCs
+
+# Adding cluster info to our pca_data
+pca_data$cluster <- factor(k_means_result_share$cluster)
+
+share_colors = c("#1f77b4", "#ff7f0e", "#2ca02c","#d62728", "#9467bd", "#8c564b", "#e377c2")
+  
+# Using the fviz package, we will visualize our pca generated variables against our clusters formed. This will ideally give us a clearer look if there is decent seperation of the topics  
+cluster_visualizations_share <- fviz_cluster(k_means_result_share, data = pca_data[, 1:2], 
+           geom = "point", 
+           ellipse.type = "convex", 
+           ggtheme = theme_minimal()) +
+  scale_color_manual(values = share_colors) +
+  labs(title = "Shares Clustering",
+     x = "Principal Component 1",
+     y = "Principal Component 2") +
+  theme(
+    plot.title = element_text(hjust = 0.5),  # Center the title
+    axis.title.x = element_text(size = 12),  # Optionally adjust axis title size
+    axis.title.y = element_text(size = 12),  # Optionally adjust axis title size
+  )
+  
+
+cluster_visualizations_share
+
+pca_data_3d <- as.data.frame(pca_result$x[, 1:3])
+
+pca_data_3d$cluster <- factor(k_means_result_share$cluster)
+
+fig <- plot_ly(pca_data_3d, 
+               x = ~PC1, y = ~PC2, z = ~PC3, 
+               color = ~cluster, 
+               colors = share_colors, # Customize colors as needed
+               type = 'scatter3d', 
+               mode = 'markers',
+               marker = list(size = 7)) %>%
+  layout(title = "3D Shares Clustering",
+         scene = list(xaxis = list(title = 'Principal Component 1'),
+                      yaxis = list(title = 'Principal Component 2'),
+                      zaxis = list(title = 'Principal Component 3')),
+         legend = list(title = list(text = "Cluster Assignment")))
+
+# Show the plot
+fig
+
+```
+
+
+
+
+### Embedding model
+```{r}
+share_tune_spec <- multinom_reg(penalty = 0.08858668, mixture = 0.4) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+set.seed(12345)
+
+# Convert to data frame
+topic_df <- as.data.frame(share_stm$theta)
+  
+# Run PCA
+pca_result <- prcomp(topic_df, center = TRUE, scale. = TRUE)
+
+# Prepare PCA data
+pca_data <- as.data.frame(pca_result$x[, 1:5])  # Five PCs
+
+k_mean <- kmeans(topic_df, centers = K_means_share)
+  
+pca_data$cluster <- k_mean$cluster  # Add cluster info
+
+pca_data <- cbind(orig_num = share_trn$orig_num, pca_data)
+    
+cluster_temp_label_df <- left_join(share_test, pca_data, by = "orig_num") %>% filter(!is.na(cluster))
+
+cluster_temp_label_df <- cluster_temp_label_df[duplicated(cluster_temp_label_df),]
+
+share_rec <- recipe(purpose ~ PC1 + PC2 + PC3 + PC4 + PC5 + cluster, data = cluster_temp_label_df) %>%
+#  step_impute_median(cluster) %>%
+  step_normalize(all_predictors())
+  
+share_wf <- workflow() %>%
+  add_recipe(share_rec) %>%
+  add_model(share_tune_spec)
+
+share_fit <- fit(share_wf, data = cluster_temp_label_df)
+
+results_test <- bind_cols(cluster_temp_label_df, predict(share_fit, cluster_temp_label_df), predict(share_fit, cluster_temp_label_df, type = "prob")) %>%
+  mutate(purpose = factor(purpose, c("Shares advice", "Shares event information", "Shares materials", "Shares personal information", "Shares professional information", "Shares research", "Shares STP-specific information"))) %>%
+  filter(!is.na(purpose)) %>%
+  janitor::clean_names()
+
+
+(performance <- performance %>%
+    bind_rows(tibble(model = "multi_share_purpose",
+                     test_acc = as.numeric(accuracy(results_test, truth = purpose, estimate = pred_class)$.estimate),
+                     test_roc = as.numeric(roc_auc(results_test, pred_shares_advice:pred_shares_stp_specific_information, truth = purpose)$.estimate),
+                     test_f = as.numeric(f_meas(results_test, truth = purpose, estimate = pred_class)$.estimate, estimator = "macro_weighted")))
+)
+
+
+```
+
+

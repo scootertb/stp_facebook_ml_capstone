@@ -1,0 +1,279 @@
+---
+title: "stm_purpose_binary_meta"
+output: html_document
+date: "2024-10-01"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(readxl)
+library(tidyverse)
+library(stringr)
+library(quanteda)
+library(stm)
+library(tm)
+library(tidymodels)
+library(yardstick)
+library(caret)
+library(factoextra)
+library(kknn)
+
+
+```
+
+# Setup Parallel Processing
+```{r}
+cl <- parallel::makePSOCKcluster(parallel::detectCores(logical = FALSE))
+doParallel::registerDoParallel(cl)
+
+```
+
+# Read in Data
+```{r}
+full_df <- read_excel("data/STP_Facebook_Scrape_MachineLearning_RandomlySelectedPosts.xlsx", sheet = "INCLUDED POSTS RANDOM ORDER") %>%
+  janitor::clean_names() %>%
+  filter(!is.na(message)) %>%
+  select(original_number_for_this_post, message, post_created_date, type, likes, comments, shares) %>%
+  rename(orig_num = original_number_for_this_post)
+
+# The sheet to be used from the mock posts should be determined once a finalized version is obtained
+labeled_df <- read_excel("data/STP_Facebook_Scrape_MachineLearning_TrainingPosts.xlsx") %>%
+  janitor::clean_names() %>%
+  select(original_number_for_this_post, message, original_prong_1_purpose, post_created_date, type, likes, comments, shares) %>%
+  rename(orig_num = original_number_for_this_post,
+         purpose = original_prong_1_purpose) %>%
+  filter(!str_detect(purpose, "Uncodable"))
+
+sum(is.na(labeled_df$purpose))
+  
+comb_df <- labeled_df %>% select(!purpose) %>% rbind(full_df) %>% filter(nchar(message) > 5 & orig_num != 7009 & orig_num != 9216)
+
+simple_df <- labeled_df %>%
+  mutate(purpose_simple = case_when(
+    str_detect(purpose, "[Ss]hare") ~ "Share",
+    str_detect(purpose, "[Rr]equest") ~ "Request"))
+
+```
+
+# Text processing and some feature engineering
+```{r}
+# Use this in meta data script but not here
+comb_df <- comb_df %>%
+  mutate(year = str_extract(comb_df$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 1),
+         month = str_extract(comb_df$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 2),
+         day = str_extract(comb_df$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 3),
+         link_presence = ifelse(str_detect(message, "http[s]*:\\S+"), "1", "0"),
+         character_count = nchar(message))
+
+full_tokens <- comb_df$message %>%
+  tokens(what = "word",
+         remove_punct = TRUE,
+         remove_numbers = TRUE) %>%
+  tokens_tolower() %>%
+  tokens_remove(stopwords("english"))
+
+dfm <- dfm(full_tokens)
+
+topfeatures(dfm, n = 20, scheme = "docfreq")
+
+```
+
+
+# Fitting STM
+```{r}
+dfm_stm <- convert(dfm, to = "stm")
+
+view(dfm_stm$documents) # LOOK INTO DOCUMENTS OBJ
+# List of K values you want to try
+K_values <- seq(2, 27, by = 1)
+
+# Create an empty list to store the models
+stm_models <- list()
+
+# Loop through each K value and create the STM model
+for (K in K_values) {
+  model_name <- paste0("stm_meta_", K)  # Generate model name
+  stm_models[[model_name]] <- stm(documents = dfm_stm$documents,
+                                  vocab = dfm_stm$vocab,
+                                  K = K,
+                                  prevalence = ~ year + month + likes + shares + comments + type + link_presence + character_count,
+                                  data = comb_df,
+                                  verbose = FALSE)
+}
+
+```
+
+# K-means binary clustering
+
+```{r}
+set.seed(12345)
+
+K_means_binary <- 2
+
+k_means_result <- list()
+
+for (model_name in names(stm_models)) {
+  # Extract the model
+  stm_model <- stm_models[[model_name]]
+  
+  # Get topic proportions
+  topic_proportions <- stm_model$theta
+  
+  # Convert to data frame
+  topic_df <- as.data.frame(topic_proportions)
+  
+  # Run K-means clustering
+  topic_name <- paste0("stm_meta_", str_extract(model_name, "[0-9]+"))
+  k_means_result[[topic_name]] <- kmeans(topic_df, centers = K_means_binary)
+    
+}
+
+
+```
+
+## Cluster Visualization - Binary
+
+```{r, eval=FALSE}
+
+cluster_visualizations <- list()
+
+for (model_name in names(stm_models)) {
+  # Extract the model
+  stm_model <- stm_models[[model_name]]
+  
+  # Get topic proportions
+  topic_proportions <- stm_model$theta
+
+  # Convert to data frame
+  topic_df <- as.data.frame(topic_proportions)
+
+  # Run PCA
+  pca_result <- prcomp(topic_df, center = TRUE, scale. = TRUE)
+
+  # Prepare PCA data
+  pca_data <- as.data.frame(pca_result$x[, 1:2])  # First two PCs
+
+  # Assuming kmeans_result contains your K-means clustering results
+  pca_data$cluster <- factor(k_means_result[[model_name]]$cluster)  # Add cluster info
+
+  
+    
+  cluster_visualizations[[model_name]] <- fviz_cluster(k_means_result[[model_name]], data = pca_data[, 1:2], 
+             geom = "point", 
+             ellipse.type = "convex", 
+             ggtheme = theme_minimal()) +
+  labs(title = "K-means Clustering of Document-Topic Clusters",
+       x = "Principal Component 1",
+       y = "Principal Component 2")
+  
+}
+
+for (plot in names(cluster_visualizations)) {
+  graph <- cluster_visualizations[[plot]]
+  ggsave(paste0("graphs/", plot, "_cluster_analysis.jpeg"), plot = graph)
+  
+  
+}
+
+
+```
+
+
+# KNN for accuracy
+## Data Prep
+```{r}
+topic_df <- as.data.frame(stm_models$stm_meta_5$theta)
+
+topic_df$cluster <- k_means_result$stm_meta_5$cluster
+
+topics_df <- cbind(orig_num = comb_df$orig_num, topic_df)
+    
+cluster_df <- left_join(topics_df, comb_df, by = "orig_num") %>% select(orig_num)
+    
+cluster_label_df <- left_join(simple_df, topics_df, by = "orig_num") %>% select(purpose_simple, orig_num, cluster)
+```
+
+
+# Automated KNN for each STM
+```{r}
+performance_binary <- tibble(model = character(),
+                      trn_acc = numeric(),
+                      trn_roc = numeric(),
+                      trn_f = numeric())
+
+
+for (model_name in names(stm_models)) {
+  stm_model <- stm_models[[model_name]]
+  
+  # Get topic proportions
+  topic_df <- stm_model$theta
+
+  # Convert to data frame
+  topic_df <- as.data.frame(stm_model$theta)
+
+  k_mean <- kmeans(topic_df, centers = K_means_binary)
+  
+  topic_df$cluster <- k_mean$cluster
+
+  topics_df <- cbind(orig_num = comb_df$orig_num, topic_df)
+    
+  cluster_temp_df <- left_join(topics_df, comb_df, by = "orig_num") %>% select(orig_num, cluster)
+    
+  cluster_temp_label_df <- left_join(simple_df, topics_df, by = "orig_num") %>% select(purpose_simple, orig_num, cluster)
+  
+  # Setting seed for reproducibility
+  set.seed(12345)
+
+
+  # Since we have a seperate test set that we will be using, our training data we just be our dataset here
+  purpose_trn <- cluster_temp_label_df
+
+  # Creating 90-10 validation folds for hypertuning parameters
+  purpose_folds <- vfold_cv(purpose_trn)
+
+  knn_tune_grid <- expand_grid(neighbors = seq(5, 150, by = 1))
+
+  knn_tune_spec <- nearest_neighbor(neighbors = tune()) %>%
+    set_mode("classification") %>%
+    set_engine("kknn")
+
+  binary_knn_rec <- recipe(purpose_simple ~ cluster, data = purpose_trn) %>%
+  step_scale(cluster)
+
+  tune_wf <- workflow() %>%
+    add_recipe(binary_knn_rec) %>%
+    add_model(knn_tune_spec)
+
+  tune_rs <- tune_grid(
+    tune_wf,
+    purpose_folds,
+    grid = knn_tune_grid,
+    control = control_resamples(save_pred = TRUE),
+    metrics = metric_set(accuracy, roc_auc, f_meas)
+  )
+
+  knn_fit <- tune_rs %>%
+    select_by_pct_loss(metric = "accuracy", neighbors)
+
+  
+  performance_binary <- performance_binary %>%
+    bind_rows(tibble(model = model_name,
+                     trn_acc = (show_best(tune_rs, metric = "accuracy", n = 200) %>% 
+                                  filter(.config == knn_fit$.config) %>%   pull(as.numeric(mean))),
+                     trn_roc = (show_best(tune_rs, metric = "roc_auc", n = 200) %>% 
+                                  filter(.config == knn_fit$.config) %>% pull(as.numeric(mean))),
+                     trn_f =(show_best(tune_rs, metric = "f_meas", n = 200) %>% 
+                                  filter(.config == knn_fit$.config) %>% pull(as.numeric(mean)))))
+  
+  
+}
+
+
+performance_binary %>% arrange(desc(trn_f))
+```
+
+
+
+
+

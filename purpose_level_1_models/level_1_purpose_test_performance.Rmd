@@ -1,0 +1,465 @@
+---
+title: "level_1_purpose_test_performance"
+output: html_document
+date: "2024-11-07"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(tidyverse)
+library(readxl)
+library(tidymodels)
+library(textrecipes)
+library(discrim)
+library(vip)
+library(randomForest)
+library(randomForestExplainer)
+
+source("function_library.R")
+```
+
+# Setup Parallel Processing
+```{r}
+cl <- parallel::makePSOCKcluster(parallel::detectCores(logical = FALSE))
+doParallel::registerDoParallel(cl)
+
+```
+
+
+# Read in Data
+```{r}
+purpose_trn <- read_excel("data/STP_Facebook_Scrape_MachineLearning_TrainingPosts.xlsx") %>%
+  janitor::clean_names()
+
+vars_int <- c("message_and_link", "original_prong_1_purpose", "likes", "comments", "shares")
+
+purpose_trn <- purpose_trn |> 
+  select(all_of(vars_int)) |> 
+  rename(full_post = message_and_link,
+         purpose = original_prong_1_purpose)
+
+purpose_trn <- purpose_trn %>%
+  mutate(purpose_simple = case_when(
+    str_detect(purpose, "[Ss]hare") ~ "Share",
+    str_detect(purpose, "[Rr]equest") ~ "Request"))
+
+# For classification, we should factorize our variable as well as remove NA values
+purpose_trn <- purpose_trn %>%
+  filter(!is.na(purpose_simple)) %>%
+  mutate(purpose_simple = factor(purpose_simple, levels = c("Share", "Request"))) %>%
+  mutate(purpose = factor(purpose, c("Shares advice", "Shares event information", "Shares materials", "Shares personal information", "Shares professional information", "Shares research", "Shares STP-specific information", "Requests materials", "Requests advice", "Requests collaboration", "Requests research", "Requests commiseration"))) %>%
+  filter(!is.na(purpose))
+
+# Reading in our test data set
+purpose_test <- read_excel("data/STP_Facebook_Scrape_MachineLearning_ManualCoding_1000TestPosts.xlsx") %>%
+  janitor::clean_names()
+
+vars_int <- c("message_and_link", "prong_1_purpose", "likes", "comments", "shares")
+
+purpose_test <- purpose_test |> 
+  select(all_of(vars_int)) |> 
+  rename(full_post = message_and_link,
+         purpose = prong_1_purpose)
+
+purpose_test <- purpose_test %>%
+  mutate(purpose_simple = case_when(
+    str_detect(purpose, "[Ss]hare") ~ "Share",
+    str_detect(purpose, "[Rr]equest") ~ "Request"))
+
+# For classification, we should factorize our variable as well as remove NA values
+purpose_test <- purpose_test %>%
+  filter(!is.na(purpose_simple)) %>%
+  mutate(purpose_simple = factor(purpose_simple, levels = c("Share", "Request")))
+
+```
+
+# Preprocessing of training set
+```{r}
+# Extracting domain/article and url info
+purpose_trn <- purpose_trn %>%
+  mutate(post_no_url = str_replace_all(full_post, "http[s]*:\\S+", "URL"))
+
+# Create a column containing all urls from post
+purpose_trn <- purpose_trn %>%
+  mutate(url = str_extract_all(full_post, "http[s]*:\\S+"))
+
+# Posts that had no urls output this in the url column, so setting that to NA to make later transformations easier
+purpose_trn$url[purpose_trn$url == "character(0)"] <- NA
+
+# Creating a seperate column for each url since we had posts with multiple urls
+purpose_trn <- purpose_trn %>%
+  mutate(url = map(url, ~set_names(., paste0("", seq_along(.))))) %>%
+  unnest_wider(url, names_sep = "_")
+
+# Since we are going to apply a function across the url columns, we need to save the names to an object to act on
+url_columns <- grep("^url_", names(purpose_trn), value = TRUE)
+
+# This function creates a domain information column for each url
+purpose_trn <- create_domain_columns(purpose_trn, url_columns)
+
+# This function creates a article title information column for each url
+purpose_trn <- create_title_columns(purpose_trn, url_columns)
+
+# This function creates a columns for all relevant information in each url
+purpose_trn <- create_info_columns(purpose_trn, url_columns)
+
+# Collapsing information down to a single string
+domain_cols <- grep("^domain_", names(purpose_trn), value = TRUE)
+
+title_cols <- grep("^title_", names(purpose_trn), value = TRUE)
+
+info_cols <- grep("^info_", names(purpose_trn), value = TRUE)
+
+purpose_trn <- unite(purpose_trn, domains, all_of(domain_cols), sep = " ") %>%
+  unite(titles, all_of(title_cols), sep = " ") %>%
+  unite(infos, all_of(info_cols), sep = " ")
+
+# Saving post with url info to new column and domain/article
+purpose_trn <- purpose_trn %>%
+  mutate(post_comb = str_remove_all(full_post, "http[s]*:\\S+"))
+
+purpose_trn$post_info <- paste(purpose_trn$post_comb, purpose_trn$infos, sep = " ")
+
+purpose_trn$post_comb <- paste(purpose_trn$post_comb, purpose_trn$domains, sep = " ")
+purpose_trn$post_comb <- paste(purpose_trn$post_comb, purpose_trn$titles, sep = " ")
+
+
+```
+
+# Preprocessing of testing set
+```{r}
+# Extracting domain/article and url info
+purpose_test <- purpose_test %>%
+  mutate(post_no_url = str_replace_all(full_post, "http[s]*:\\S+", "URL"))
+
+# Create a column containing all urls from post
+purpose_test <- purpose_test %>%
+  mutate(url = str_extract_all(full_post, "http[s]*:\\S+"))
+
+# Posts that had no urls output this in the url column, so setting that to NA to make later transformations easier
+purpose_test$url[purpose_test$url == "character(0)"] <- NA
+
+# Creating a seperate column for each url since we had posts with multiple urls
+purpose_test <- purpose_test %>%
+  mutate(url = map(url, ~set_names(., paste0("", seq_along(.))))) %>%
+  unnest_wider(url, names_sep = "_")
+
+# Since we are going to apply a function across the url columns, we need to save the names to an object to act on
+url_columns <- grep("^url_", names(purpose_test), value = TRUE)
+
+# This function creates a domain information column for each url
+purpose_test <- create_domain_columns(purpose_test, url_columns)
+
+# This function creates a article title information column for each url
+purpose_test <- create_title_columns(purpose_test, url_columns)
+
+# This function creates a columns for all relevant information in each url
+purpose_test <- create_info_columns(purpose_test, url_columns)
+
+# Collapsing information down to a single string
+domain_cols <- grep("^domain_", names(purpose_test), value = TRUE)
+
+title_cols <- grep("^title_", names(purpose_test), value = TRUE)
+
+info_cols <- grep("^info_", names(purpose_test), value = TRUE)
+
+purpose_test <- unite(purpose_test, domains, all_of(domain_cols), sep = " ") %>%
+  unite(titles, all_of(title_cols), sep = " ") %>%
+  unite(infos, all_of(info_cols), sep = " ")
+
+# Saving post with url info to new column and domain/article
+purpose_test <- purpose_test %>%
+  mutate(post_comb = str_remove_all(full_post, "http[s]*:\\S+"))
+
+purpose_test$post_info <- paste(purpose_test$post_comb, purpose_test$infos, sep = " ")
+
+purpose_test$post_comb <- paste(purpose_test$post_comb, purpose_test$domains, sep = " ")
+purpose_test$post_comb <- paste(purpose_test$post_comb, purpose_test$titles, sep = " ")
+
+
+```
+
+
+# Setup for model
+```{r}
+performance <- tibble(model = character(),
+                      test_acc = numeric(),
+                      test_roc = numeric(),
+                      test_f = numeric())
+```
+
+
+# Binary
+
+## No Meta
+Parameter specifications here were determined from 'purpose_binary_classifier.rmd'
+```{r}
+# Setting seed for reproducibility
+set.seed(12345)
+
+rf_binary_nometa_spec <- rand_forest(trees = 500, mtry = 30) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("classification")
+
+rf_binary_nometa_rec <-
+  recipe(purpose_simple ~ full_post, data = purpose_trn) %>%
+  step_tokenize(full_post,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(full_post, max_tokens = 250) %>%
+  step_tfidf(full_post)
+
+rf_binary_nometa_wf <- workflow() %>%
+  add_recipe(rf_binary_nometa_rec) %>%
+  add_model(rf_binary_nometa_spec)
+
+rf_fit <- fit(rf_binary_nometa_wf, data = purpose_trn)
+
+
+results_test <- bind_cols(purpose_test, predict(rf_fit, purpose_test), predict(rf_fit, purpose_test, type = "prob")$.pred_Share) %>% rename(prob = ...21)
+
+(performance <- performance %>%
+    bind_rows(tibble(model = "binary_purpose_nometa",
+                     test_acc = as.numeric(accuracy(results_test, truth = purpose_simple, estimate = .pred_class)$.estimate),
+                     test_roc = as.numeric(roc_auc(results_test, prob, truth = purpose_simple)$.estimate),
+                     test_f = as.numeric(f_meas(results_test, truth = purpose_simple, estimate = .pred_class)$.estimate)))
+)
+
+```
+
+## Meta
+Parameter specifications here were determined from 'supplement_purpose_binary.rmd'
+```{r}
+# Setting seed for reproducibility
+set.seed(12345)
+
+rf_binary_meta_spec <- rand_forest(trees = 500, mtry = 30) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("classification")
+
+rf_binary_meta_rec <-
+  recipe(purpose_simple ~ full_post + likes + shares + comments, data = purpose_trn) %>%
+  step_tokenize(full_post,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(full_post, max_tokens = 250) %>%
+  step_tfidf(full_post)
+
+rf_binary_meta_wf <- workflow() %>%
+  add_recipe(rf_binary_meta_rec) %>%
+  add_model(rf_binary_meta_spec)
+
+rf_fit_best <- fit(rf_binary_meta_wf, data = purpose_trn)
+
+
+results_test <- bind_cols(purpose_test, predict(rf_fit_best, purpose_test), predict(rf_fit_best, purpose_test, type = "prob")$.pred_Share) %>% rename(prob = ...21)
+
+(performance <- performance %>%
+    bind_rows(tibble(model = "binary_purpose_meta",
+                     test_acc = as.numeric(accuracy(results_test, truth = purpose_simple, estimate = .pred_class)$.estimate),
+                     test_roc = as.numeric(roc_auc(results_test, prob, truth = purpose_simple)$.estimate),
+                     test_f = as.numeric(f_meas(results_test, truth = purpose_simple, estimate = .pred_class)$.estimate)))
+)
+
+```
+
+# Multi-Class
+## No meta full (No binary splitting) multi class
+Model specifications based on 'purpose_multi_classifier.rmd'
+```{r}
+# Setting seed for reproducibility
+set.seed(12345)
+
+rf_full_multi_spec <- rand_forest(trees = 500, mtry = 25) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("classification")
+
+rf_full_multi_rec <-
+  recipe(purpose ~ full_post, data = purpose_trn) %>%
+  step_tokenize(full_post,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(full_post, max_tokens = 1000) %>%
+  step_tfidf(full_post)
+
+rf_full_multi_wf <- workflow() %>%
+  add_recipe(rf_full_multi_rec) %>%
+  add_model(rf_full_multi_spec)
+
+rf_fit <- fit(rf_full_multi_wf, data = purpose_trn)
+
+results_test <- bind_cols(purpose_test, predict(rf_fit, purpose_test), predict(rf_fit, purpose_test, type = "prob")) %>%
+  mutate(purpose = factor(purpose, c("Shares advice", "Shares event information", "Shares materials", "Shares personal information", "Shares professional information", "Shares research", "Shares STP-specific information", "Requests materials", "Requests advice", "Requests collaboration", "Requests research", "Requests commiseration"))) %>%
+  filter(!is.na(purpose)) %>%
+  janitor::clean_names()
+
+
+(performance <- performance %>%
+    bind_rows(tibble(model = "multi_nometa_purpose",
+                     test_acc = as.numeric(accuracy(results_test, truth = purpose, estimate = pred_class)$.estimate),
+                     test_roc = as.numeric(roc_auc(results_test, pred_shares_advice:pred_requests_commiseration, truth = purpose)$.estimate),
+                     test_f = as.numeric(f_meas(results_test, truth = purpose, estimate = pred_class)$.estimate)))
+)
+
+
+```
+
+## Meta full (No binary splitting) multi class
+Model specifications based on 'supplement_purpose_multi.rmd'
+```{r}
+# Setting seed for reproducibility
+set.seed(12345)
+
+rf_full_multi_spec <- rand_forest(trees = 500, mtry = 25) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("classification")
+
+rf_full_multi_rec <-
+  recipe(purpose ~ full_post + likes + shares + comments, data = purpose_trn) %>%
+  step_tokenize(full_post,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(full_post, max_tokens = 500) %>%
+  step_tfidf(full_post)
+
+rf_full_multi_wf <- workflow() %>%
+  add_recipe(rf_full_multi_rec) %>%
+  add_model(rf_full_multi_spec)
+
+rf_fit <- fit(rf_full_multi_wf, data = purpose_trn)
+
+results_test <- bind_cols(purpose_test, predict(rf_fit, purpose_test), predict(rf_fit, purpose_test, type = "prob")) %>%
+  mutate(purpose = factor(purpose, c("Shares advice", "Shares event information", "Shares materials", "Shares personal information", "Shares professional information", "Shares research", "Shares STP-specific information", "Requests materials", "Requests advice", "Requests collaboration", "Requests research", "Requests commiseration"))) %>%
+  filter(!is.na(purpose)) %>%
+  janitor::clean_names()
+
+
+(performance <- performance %>%
+    bind_rows(tibble(model = "multi_meta_purpose",
+                     test_acc = as.numeric(accuracy(results_test, truth = purpose, estimate = pred_class)$.estimate),
+                     test_roc = as.numeric(roc_auc(results_test, pred_shares_advice:pred_requests_commiseration, truth = purpose)$.estimate),
+                     test_f = as.numeric(f_meas(results_test, truth = purpose, estimate = pred_class)$.estimate)))
+)
+
+
+```
+
+
+## Share binary splitting multi class
+Model specifications based on 'share_multi_classifier.rmd'
+```{r}
+purpose_share_trn <- purpose_trn %>%
+  filter(str_detect(purpose, "Share")) %>%
+  mutate(purpose = factor(purpose, c("Shares advice", "Shares event information", "Shares materials", "Shares personal information", "Shares professional information", "Shares research", "Shares STP-specific information"))) %>%
+  filter(!is.na(purpose))
+
+purpose_share_test <- purpose_test %>%
+  filter(str_detect(purpose, "Share")) %>%
+  mutate(purpose = factor(purpose, c("Shares advice", "Shares event information", "Shares materials", "Shares personal information", "Shares professional information", "Shares research", "Shares STP-specific information"))) %>%
+  filter(!is.na(purpose))
+
+
+# Setting seed for reproducibility
+set.seed(12345)
+
+share_info_rf_spec <- rand_forest(trees = 1500, mtry = 20) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("classification")
+
+multi_share_info_rec <- recipe(purpose ~ post_info, data = purpose_share_trn) %>%
+  step_tokenize(post_info,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(post_info, max_tokens = 750) %>%
+  step_tfidf(post_info) %>%
+  step_normalize(all_predictors())
+
+info_rf_wf <- workflow() %>%
+  add_recipe(multi_share_info_rec) %>%
+  add_model(share_info_rf_spec)
+
+
+rf_fit <- fit(info_rf_wf, data = purpose_share_trn)
+
+results_test <- bind_cols(purpose_share_test, predict(rf_fit, purpose_share_test), predict(rf_fit, purpose_share_test, type = "prob")) %>%
+  mutate(purpose = factor(purpose, c("Shares advice", "Shares event information", "Shares materials", "Shares personal information", "Shares professional information", "Shares research", "Shares STP-specific information"))) %>%
+  filter(!is.na(purpose)) %>%
+  janitor::clean_names()
+
+
+(performance <- performance %>%
+    bind_rows(tibble(model = "multi_share_purpose",
+                     test_acc = as.numeric(accuracy(results_test, truth = purpose, estimate = pred_class)$.estimate),
+                     test_roc = as.numeric(roc_auc(results_test, pred_shares_advice:pred_shares_stp_specific_information, truth = purpose)$.estimate),
+                     test_f = as.numeric(f_meas(results_test, truth = purpose, estimate = pred_class)$.estimate)))
+)
+
+
+
+```
+
+## Request binary splitting multi class
+Model specifications based on 'request_multi_classifier.rmd'
+```{r}
+purpose_request_trn <- purpose_trn %>%
+  filter(str_detect(purpose, "Request")) %>%
+  mutate(purpose = factor(purpose, c("Requests materials", "Requests advice", "Requests collaboration", "Requests research", "Requests commiseration"))) %>%
+  filter(!is.na(purpose))
+
+purpose_request_test <- purpose_test %>%
+  filter(str_detect(purpose, "Request")) %>%
+  mutate(purpose = factor(purpose, c("Requests materials", "Requests advice", "Requests collaboration", "Requests research", "Requests commiseration"))) %>%
+  filter(!is.na(purpose))
+
+
+# Setting seed for reproducibility
+set.seed(12345)
+
+request_full_lasso_spec <- multinom_reg(penalty = 1.623777, mixture = 0) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+multi_request_full_rec <- recipe(purpose ~ full_post, data = purpose_request_trn) %>%
+  step_tokenize(full_post,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(full_post, max_tokens = 500) %>%
+  step_tfidf(full_post) %>%
+  step_normalize(all_predictors())
+
+full_lasso_wf <- workflow() %>%
+  add_recipe(multi_request_full_rec) %>%
+  add_model(request_full_lasso_spec)
+
+
+rf_fit <- fit(full_lasso_wf, data = purpose_request_trn)
+
+results_test <- bind_cols(purpose_request_test, predict(rf_fit, purpose_request_test), predict(rf_fit, purpose_request_test, type = "prob")) %>%
+  mutate(purpose = factor(purpose, c("Requests materials", "Requests advice", "Requests collaboration", "Requests research", "Requests commiseration"))) %>%
+  filter(!is.na(purpose)) %>%
+  janitor::clean_names()
+
+
+(performance <- performance %>%
+    bind_rows(tibble(model = "multi_request_purpose",
+                     test_acc = as.numeric(accuracy(results_test, truth = purpose, estimate = pred_class)$.estimate),
+                     test_roc = as.numeric(roc_auc(results_test, pred_requests_materials:pred_requests_commiseration, truth = purpose)$.estimate),
+                     test_f = as.numeric(f_meas(results_test, truth = purpose, estimate = pred_class)$.estimate)))
+)
+
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+

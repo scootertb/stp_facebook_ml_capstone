@@ -1,0 +1,607 @@
+---
+title: "stm_feedforward_multi"
+output: html_document
+date: "2024-10-06"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(readxl)
+library(tidyverse)
+library(stringr)
+library(quanteda)
+library(stm)
+library(tm)
+library(tidymodels)
+library(yardstick)
+library(textrecipes)
+
+```
+
+# Setup Parallel Processing
+```{r}
+cl <- parallel::makePSOCKcluster(parallel::detectCores(logical = FALSE))
+doParallel::registerDoParallel(cl)
+
+```
+
+# Read in Data
+```{r}
+full_df <- read_excel("data/STP_Facebook_Scrape_MachineLearning_RandomlySelectedPosts.xlsx", sheet = "INCLUDED POSTS RANDOM ORDER") %>%
+  janitor::clean_names() %>%
+  filter(!is.na(message)) %>%
+  select(original_number_for_this_post, message, post_created_date, type, likes, comments, shares) %>%
+  rename(orig_num = original_number_for_this_post)
+
+# The sheet to be used from the mock posts should be determined once a finalized version is obtained
+labeled_df <- read_excel("data/STP_Facebook_Scrape_MachineLearning_TrainingPosts.xlsx") %>%
+  janitor::clean_names() %>%
+  select(original_number_for_this_post, message, original_prong_1_purpose, post_created_date, type, likes, comments, shares) %>%
+  rename(orig_num = original_number_for_this_post,
+         purpose = original_prong_1_purpose) %>%
+  filter(!str_detect(purpose, "Uncodable"))
+
+labeled_share_df <- labeled_df %>%
+  filter(str_detect(purpose, "[Ss]hare"))
+
+labeled_request_df <- labeled_df %>%
+  filter(str_detect(purpose, "[Rr]equest"))
+
+sum(is.na(labeled_df$purpose))
+  
+comb_df <- labeled_df %>% select(!purpose) %>% rbind(full_df) %>% filter(nchar(message) > 5 & orig_num != 7009 & orig_num != 9216)
+
+```
+
+# Preprocessing
+
+```{r}
+simple_df <- labeled_df %>%
+  mutate(purpose_simple = case_when(
+    str_detect(purpose, "[Ss]hare") ~ "Share",
+    str_detect(purpose, "[Rr]equest") ~ "Request"))
+
+sum(is.na(simple_df$purpose_simple))
+
+# For classification, we should factorize our variable as well as remove NA values
+simple_df <- simple_df %>%
+  filter(!is.na(purpose_simple)) %>%
+  mutate(purpose_simple = factor(purpose_simple, levels = c("Share", "Request")))
+
+levels(simple_df$purpose_simple)
+```
+
+# Supervised - GLMNET for binary classification
+The reason we are using this is because in 'stm_binary', we tested to see if a binary cluster analysis would perform better than our original tf-idf into glmnet binary classifier. Spoilers, GLMNET performed better.
+## Model Setup
+
+```{r}
+# Setting seed for reproducibility
+set.seed(12345)
+
+# Assigning data splits
+purpose_trn <- training(simple_df)
+
+# Creating 90-10 validation folds for hypertuning parameters
+purpose_folds <- vfold_cv(purpose_trn)
+
+performance_binary <- tibble(model = character(),
+                      trn_acc = numeric(),
+                      trn_roc = numeric(),
+                      trn_f = numeric())
+
+lasso_grid <- grid_regular(penalty(range = c(-4, 4)),
+                          max_tokens(range = c(1000, 5000)),
+                          mixture(range = c(0, 1)),
+                          levels = c(penalty = 20, max_tokens = 3, mixture = 6))
+
+lasso_tune_spec <- logistic_reg(penalty = tune(), mixture = tune()) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+```
+
+
+## Tuning Hyperparameters
+```{r}
+purpose_binary_rec <-
+  recipe(purpose_simple ~ message + likes + shares + comments + type, data = purpose_trn) %>%
+  step_tokenize(message,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(message, max_tokens = tune()) %>%
+  step_tfidf(message) %>%
+  step_novel(type) %>%
+  step_dummy(all_nominal_predictors()) %>%
+  step_zv(contains("type")) %>%
+  step_normalize(all_predictors())
+
+tune_wf <- workflow() %>%
+  add_recipe(purpose_binary_rec) %>%
+  add_model(lasso_tune_spec)
+
+tune_rs <- tune_grid(
+  tune_wf,
+  purpose_folds,
+  grid = lasso_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(tune_rs) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture, and number of tokens"
+  )
+
+lasso_fit <- tune_rs %>%
+  select_by_pct_loss(metric = "f_meas", -penalty)
+
+```
+
+## Performance in Val/Test
+```{r}
+(performance_binary <- performance_binary %>%
+  bind_rows(tibble(model = "glm",
+                   trn_acc = (show_best(tune_rs, metric = "accuracy", n = 100) %>% filter(.config == lasso_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs, metric = "roc_auc", n = 100) %>% filter(.config == lasso_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(tune_rs, metric = "f_meas", n = 100) %>% filter(.config == lasso_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+best_wf <- finalize_workflow(tune_wf, lasso_fit)
+
+best_fit <- last_fit(best_wf, purpose_split)
+
+
+(final_perf <- tibble(model = "best_fit",
+                    trn_acc = (show_best(tune_rs, metric = "accuracy", n = 150) %>% filter(.config == lasso_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs, metric = "roc_auc", n = 150) %>% filter(.config == lasso_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(tune_rs, metric = "f_meas", n = 100) %>% filter(.config == lasso_fit$.config) %>% pull(as.numeric(mean))),
+                   test_acc = (collect_metrics(best_fit) %>% filter(.metric == "accuracy") %>% pull(.estimate)),
+                   test_roc = (collect_metrics(best_fit) %>% filter(.metric == "roc_auc") %>% pull(.estimate)),
+                   test_f = (collect_metrics(best_fit) %>% filter(.metric == "f_meas") %>% pull(.estimate)))
+)
+
+
+```
+
+# Applying predictions to full data
+```{r}
+comb_simple_df <- comb_df %>%
+  mutate(purpose_simple = predict(extract_workflow(best_fit), comb_df)$.pred_class)
+
+
+```
+
+# Data preprocessing for Multi-class
+
+```{r}
+share_df <- comb_simple_df %>%
+  filter(purpose_simple == "Share")
+
+request_df <- comb_simple_df %>%
+  filter(purpose_simple == "Request")
+
+```
+
+
+# Text processing and some feature engineering
+```{r}
+# Use this in meta data script but not here
+share_df <- share_df %>%
+  mutate(year = str_extract(share_df$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 1),
+         month = str_extract(share_df$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 2),
+         day = str_extract(share_df$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 3),
+         link_presence = ifelse(str_detect(message, "http[s]*:\\S+"), "1", "0"),
+         character_count = nchar(message))
+
+request_df <- request_df %>%
+  mutate(year = str_extract(request_df$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 1),
+         month = str_extract(request_df$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 2),
+         day = str_extract(request_df$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 3),
+         link_presence = ifelse(str_detect(message, "http[s]*:\\S+"), "1", "0"),
+         character_count = nchar(message))
+
+share_tokens <- share_df$message %>%
+  tokens(what = "word",
+         remove_punct = TRUE,
+         remove_numbers = TRUE) %>%
+  tokens_tolower() %>%
+  tokens_remove(stopwords("english"))
+
+request_tokens <- request_df$message %>%
+  tokens(what = "word",
+         remove_punct = TRUE,
+         remove_numbers = TRUE) %>%
+  tokens_tolower() %>%
+  tokens_remove(stopwords("english"))
+
+
+dfm_share <- dfm(share_tokens)
+
+dfm_request <- dfm(request_tokens)
+
+topfeatures(dfm_share, n = 20, scheme = "docfreq")
+
+topfeatures(dfm_request, n = 20, scheme = "docfreq")
+
+```
+
+# Fitting STM for Shares and Requests
+
+```{r}
+dfm_share_stm <- convert(dfm_share, to = "stm")
+
+dfm_request_stm <- convert(dfm_request, to = "stm")
+
+# List of K values you want to try
+K_values <- seq(5, 35, by = 1)
+
+# Create an empty list to store the models
+stm_share_models <- list()
+
+stm_request_models <- list()
+
+# Loop through each K value and create the STM model
+for (K in K_values) {
+  model_name <- paste0("stm_meta_", K)  # Generate model name
+  stm_share_models[[model_name]] <- stm(documents = dfm_share_stm$documents,
+                                  vocab = dfm_share_stm$vocab,
+                                  K = K,
+                                  prevalence = ~ year + month + likes + shares + comments + type + link_presence + character_count,
+                                  data = share_df,
+                                  verbose = FALSE)
+}
+
+for (K in K_values) {
+  model_name <- paste0("stm_meta_", K)  # Generate model name
+  stm_request_models[[model_name]] <- stm(documents = dfm_request_stm$documents,
+                                  vocab = dfm_request_stm$vocab,
+                                  K = K,
+                                  prevalence = ~ year + month + likes + shares + comments + type + link_presence + character_count,
+                                  data = request_df,
+                                  verbose = FALSE)
+}
+
+
+```
+
+# K-means multi clustering
+
+```{r}
+set.seed(12345)
+
+table(labeled_share_df$purpose)
+
+K_means_share <- 7
+
+table(labeled_request_df$purpose)
+
+K_means_request <- 5
+
+k_means_share <- list()
+
+k_means_request <- list()
+
+for (model_name in names(stm_share_models)) {
+  # Extract the model
+  stm_model <- stm_share_models[[model_name]]
+  
+  # Get topic proportions
+  topic_proportions <- stm_model$theta
+  
+  # Convert to data frame
+  topic_df <- as.data.frame(topic_proportions)
+  
+  # Run K-means clustering
+  topic_name <- paste0("stm_meta_", str_extract(model_name, "[0-9]+"))
+  k_means_share[[topic_name]] <- kmeans(topic_df, centers = K_means_share)
+    
+}
+
+for (model_name in names(stm_request_models)) {
+  # Extract the model
+  stm_model <- stm_request_models[[model_name]]
+  
+  # Get topic proportions
+  topic_proportions <- stm_model$theta
+  
+  # Convert to data frame
+  topic_df <- as.data.frame(topic_proportions)
+  
+  # Run K-means clustering
+  topic_name <- paste0("stm_meta_", str_extract(model_name, "[0-9]+"))
+  k_means_request[[topic_name]] <- kmeans(topic_df, centers = K_means_request)
+    
+}
+
+```
+
+
+## Cluster Visualizations
+
+```{r, eval=FALSE}
+
+share_visualizations <- list()
+
+request_visualizations <- list()
+
+for (model_name in names(stm_share_models)) {
+  # Extract the model
+  stm_model <- stm_share_models[[model_name]]
+  
+  # Get topic proportions
+  topic_proportions <- stm_model$theta
+
+  # Convert to data frame
+  topic_df <- as.data.frame(topic_proportions)
+
+  # Run PCA
+  pca_result <- prcomp(topic_df, center = TRUE, scale. = TRUE)
+
+  # Prepare PCA data
+  pca_data <- as.data.frame(pca_result$x[, 1:2])  # First two PCs
+
+  # Assuming kmeans_result contains your K-means clustering results
+  pca_data$cluster <- factor(k_means_share[[model_name]]$cluster)  # Add cluster info
+
+  
+    
+  share_visualizations[[model_name]] <- fviz_cluster(k_means_share[[model_name]], data = pca_data[, 1:2], 
+             geom = "point", 
+             ellipse.type = "convex", 
+             ggtheme = theme_minimal()) +
+  labs(title = "K-means Clustering of Document-Topic Clusters",
+       x = "Principal Component 1",
+       y = "Principal Component 2")
+  
+}
+
+for (plot in names(share_visualizations)) {
+  graph <- share_visualizations[[plot]]
+  ggsave(paste0("graphs/share_multi/", plot, "_cluster_analysis.jpeg"), plot = graph)
+  
+}
+
+for (model_name in names(stm_request_models)) {
+  # Extract the model
+  stm_model <- stm_request_models[[model_name]]
+  
+  # Get topic proportions
+  topic_proportions <- stm_model$theta
+
+  # Convert to data frame
+  topic_df <- as.data.frame(topic_proportions)
+
+  # Run PCA
+  pca_result <- prcomp(topic_df, center = TRUE, scale. = TRUE)
+
+  # Prepare PCA data
+  pca_data <- as.data.frame(pca_result$x[, 1:2])  # First two PCs
+
+  # Assuming kmeans_result contains your K-means clustering results
+  pca_data$cluster <- factor(k_means_request[[model_name]]$cluster)  # Add cluster info
+
+  
+    
+  request_visualizations[[model_name]] <- fviz_cluster(k_means_request[[model_name]], data = pca_data[, 1:2], 
+             geom = "point", 
+             ellipse.type = "convex", 
+             ggtheme = theme_minimal()) +
+  labs(title = "K-means Clustering of Document-Topic Clusters",
+       x = "Principal Component 1",
+       y = "Principal Component 2")
+  
+}
+
+for (plot in names(request_visualizations)) {
+  graph <- request_visualizations[[plot]]
+  ggsave(paste0("graphs/request_multi/", plot, "_cluster_analysis.jpeg"), plot = graph)
+  
+}
+
+rm(request_visualizations)
+rm(share_visualizations)
+
+```
+
+# Setup Parallel Processing
+```{r}
+cl <- parallel::makePSOCKcluster(parallel::detectCores(logical = FALSE))
+doParallel::registerDoParallel(cl)
+
+```
+
+
+
+# Automated KNN for each share STM
+
+## Share
+```{r}
+performance_share <- tibble(model = character(),
+                      trn_acc = numeric(),
+                      trn_roc = numeric(),
+                      trn_f = numeric())
+
+set.seed(12345)
+
+for (model_name in names(stm_share_models)) {
+  stm_model <- stm_share_models[[model_name]]
+  
+  # Get topic proportions
+  topic_df <- stm_model$theta
+
+  # Convert to data frame
+  topic_df <- as.data.frame(stm_model$theta)
+
+  k_mean <- kmeans(topic_df, centers = K_means_share)
+  
+  topic_df$cluster <- k_mean$cluster
+
+  topics_df <- cbind(orig_num = share_df$orig_num, topic_df)
+    
+  cluster_temp_df <- left_join(topics_df, share_df, by = "orig_num") %>% select(orig_num, cluster)
+    
+  cluster_temp_label_df <- left_join(labeled_share_df, topics_df, by = "orig_num") %>% 
+    select(purpose, orig_num, cluster) %>%
+    filter(!is.na(cluster))
+
+  # Since we have a seperate test set that we will be using, our training data we just be our dataset here
+  purpose_trn <- cluster_temp_label_df
+
+  # Creating 90-10 validation folds for hypertuning parameters
+  purpose_folds <- vfold_cv(purpose_trn)
+
+  knn_tune_grid <- expand_grid(neighbors = seq(5, 150, by = 1))
+
+  knn_tune_spec <- nearest_neighbor(neighbors = tune()) %>%
+    set_mode("classification") %>%
+    set_engine("kknn")
+
+  knn_rec <- recipe(purpose ~ cluster, data = purpose_trn) %>%
+#    step_impute_median(cluster) %>%
+    step_scale(cluster)
+
+  tune_wf <- workflow() %>%
+    add_recipe(knn_rec) %>%
+    add_model(knn_tune_spec)
+
+  tune_rs <- tune_grid(
+    tune_wf,
+    purpose_folds,
+    grid = knn_tune_grid,
+    control = control_resamples(save_pred = TRUE),
+    metrics = metric_set(accuracy, roc_auc, f_meas)
+  )
+
+  knn_fit <- tune_rs %>%
+    select_by_pct_loss(metric = "f_meas", neighbors)
+
+  
+  performance_share <- performance_share %>%
+    bind_rows(tibble(model = model_name,
+                     trn_acc = (show_best(tune_rs, metric = "accuracy", n = 200) %>% 
+                                  filter(.config == knn_fit$.config) %>%   pull(as.numeric(mean))),
+                     trn_roc = (show_best(tune_rs, metric = "roc_auc", n = 200) %>% 
+                                  filter(.config == knn_fit$.config) %>% pull(as.numeric(mean))),
+                     trn_f = (show_best(tune_rs, metric = "f_meas", n = 200) %>% 
+                                  filter(.config == knn_fit$.config) %>% pull(as.numeric(mean)))))
+  
+  
+}
+
+
+performance_share %>% arrange(desc(trn_f))
+
+```
+
+
+
+```{r}
+performance_request <- tibble(model = character(),
+                      trn_acc = numeric(),
+                      trn_roc = numeric(),
+                      trn_f = numeric())
+
+set.seed(12345)
+
+for (model_name in names(stm_request_models)) {
+  stm_model <- stm_request_models[[model_name]]
+  
+  # Get topic proportions
+  topic_df <- stm_model$theta
+
+  # Convert to data frame
+  topic_df <- as.data.frame(stm_model$theta)
+
+  k_mean <- kmeans(topic_df, centers = K_means_request)
+  
+  topic_df$cluster <- k_mean$cluster
+
+  topics_df <- cbind(orig_num = request_df$orig_num, topic_df)
+    
+  cluster_temp_df <- left_join(topics_df, request_df, by = "orig_num") %>% select(orig_num, cluster)
+    
+  cluster_temp_label_df <- left_join(labeled_request_df, topics_df, by = "orig_num") %>% 
+    select(purpose, orig_num, cluster) %>%
+    filter(!is.na(cluster))
+
+  # Initalizing 80/20 training-testing split
+  purpose_split <- initial_split(cluster_temp_label_df, prop = 4/5, strata = purpose)
+
+  # Assigning data splits
+  purpose_trn <- training(purpose_split)
+
+  purpose_test <- testing(purpose_split)
+
+  # Creating 90-10 validation folds for hypertuning parameters
+  purpose_folds <- vfold_cv(purpose_trn)
+
+  knn_tune_grid <- expand_grid(neighbors = seq(5, 150, by = 1))
+
+  knn_tune_spec <- nearest_neighbor(neighbors = tune()) %>%
+    set_mode("classification") %>%
+    set_engine("kknn")
+
+  knn_rec <- recipe(purpose ~ cluster, data = purpose_trn) %>%
+#    step_impute_median(cluster) %>%
+    step_scale(cluster)
+
+  tune_wf <- workflow() %>%
+    add_recipe(knn_rec) %>%
+    add_model(knn_tune_spec)
+
+  tune_rs <- tune_grid(
+    tune_wf,
+    purpose_folds,
+    grid = knn_tune_grid,
+    control = control_resamples(save_pred = TRUE),
+    metrics = metric_set(accuracy, roc_auc, f_meas)
+  )
+
+  knn_fit <- tune_rs %>%
+    select_by_pct_loss(metric = "f_meas", neighbors)
+
+  
+  performance_request <- performance_request %>%
+    bind_rows(tibble(model = model_name,
+                     trn_acc = (show_best(tune_rs, metric = "accuracy", n = 200) %>% 
+                                  filter(.config == knn_fit$.config) %>%   pull(as.numeric(mean))),
+                     trn_roc = (show_best(tune_rs, metric = "roc_auc", n = 200) %>% 
+                                  filter(.config == knn_fit$.config) %>% pull(as.numeric(mean))),
+                     trn_f = (show_best(tune_rs, metric = "f_meas", n = 200) %>% 
+                                  filter(.config == knn_fit$.config) %>% pull(as.numeric(mean)))))
+  
+  
+}
+
+
+performance_request %>% arrange(desc(trn_f))
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

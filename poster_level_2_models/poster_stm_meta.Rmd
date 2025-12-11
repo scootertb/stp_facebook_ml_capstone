@@ -1,0 +1,290 @@
+---
+title: "poster_stm_meta"
+output: html_document
+date: "2024-10-17"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(readxl)
+library(tidyverse)
+library(stringr)
+library(quanteda)
+library(stm)
+library(tm)
+library(tidymodels)
+library(yardstick)
+library(textrecipes)
+
+```
+
+# Setup Parallel Processing
+Parallel processing is crucial to setup to help with computation times.
+```{r}
+cl <- parallel::makePSOCKcluster(parallel::detectCores(logical = FALSE))
+doParallel::registerDoParallel(cl)
+
+```
+
+# Read in Data
+```{r}
+# This is the full unlabeled dataset of Facebook posts
+full_df <- read_excel("data/STP_Facebook_Scrape_MachineLearning_RandomlySelectedPosts.xlsx", sheet = "INCLUDED POSTS RANDOM ORDER") %>%
+  janitor::clean_names() %>%
+  filter(!is.na(message)) %>%
+  select(original_number_for_this_post, message, post_created_date, type, likes, comments, shares) %>%
+  rename(orig_num = original_number_for_this_post)
+
+# The sheet to be used from the mock posts should be determined once a finalized version is obtained
+# This dataset is our human coded set that has "true" labels
+# A notable difference here is that we filter "Uncodable" (Should maybe touch base with people to ask if this is a good idea!)
+labeled_df <- read_excel("data/STP_Facebook_Scrape_MachineLearning_TrainingPosts.xlsx") %>%
+  janitor::clean_names() %>%
+  select(original_number_for_this_post, message, original_prong_3_identity_of_poster, post_created_date, type, likes, comments, shares) %>%
+  rename(orig_num = original_number_for_this_post,
+         poster = original_prong_3_identity_of_poster) %>%
+  filter(!str_detect(poster, "Uncodable"))
+
+sum(is.na(labeled_df$poster))
+  
+comb_df <- labeled_df %>% select(!poster) %>% rbind(full_df) %>% filter(nchar(message) > 5 & orig_num != 7009 & orig_num != 9216)
+
+```
+
+# Data preprocessing for Multi-class
+
+```{r}
+# Setting our outcome class to a factor for our models to predict into. Also, because "Uncodable Poster" is not going to be predicted into very well, we are removing it for now
+poster_df <- labeled_df %>%
+  mutate(poster = factor(poster, levels = c("Graduate Student", "K-12 Teacher", "Non-Instructor Poster", "Non K-12 Professor", "Unspecified Teacher")))
+
+# Double checking that no NA's were created from coercion
+sum(is.na(poster_df$poster))
+
+# Last double check to make sure that levels of var match
+levels(poster_df$poster)
+
+```
+
+
+# Text processing and some feature engineering
+```{r}
+
+comb_df <- comb_df %>%
+  mutate(year = str_extract(comb_df$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 1),
+         month = str_extract(comb_df$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 2),
+         day = str_extract(comb_df$post_created_date, "([0-9]+)-([0-9]+)-([0-9]+)", group = 3),
+         link_presence = ifelse(str_detect(message, "http[s]*:\\S+"), "1", "0"),
+         character_count = nchar(message))
+
+
+
+# Breaking our full posts into tokens
+poster_tokens <- comb_df$message %>%
+  tokens(what = "word",
+         remove_punct = TRUE,
+         remove_numbers = TRUE) %>%
+  tokens_tolower() %>%
+  tokens_remove(stopwords("english"))
+
+# Creating a document-feature matrix for each type of token
+dfm_poster <- dfm(poster_tokens)
+
+topfeatures(dfm_poster, n = 20, scheme = "docfreq")
+
+```
+
+# Fitting STM for Shares and Requests
+
+```{r}
+# Converting our dfm to a stm friendly format
+dfm_poster_stm <- convert(dfm_poster, to = "stm")
+
+# List of K values for STM to use
+K_values <- seq(5, 35, by = 1)
+
+# Create an empty list to store the models
+stm_models <- list()
+
+
+# Loop through each K value and create the STM model for share posts
+for (K in K_values) {
+  model_name <- paste0("stm_meta_", K)  # Generate model name
+  stm_models[[model_name]] <- stm(documents = dfm_poster_stm$documents,
+                                  vocab = dfm_poster_stm$vocab,
+                                  K = K,
+                                  prevalence = ~ year + month + likes + shares + comments + type + link_presence + character_count,
+                                  data = comb_df,
+                                  verbose = FALSE)
+}
+
+
+
+```
+
+# K-means multi clustering
+
+```{r}
+# Setting seed for reproducibility
+set.seed(12345)
+
+# Poster have 5 different levels
+K_means_poster <- 5
+
+k_means_poster <- list()
+
+# Fitting cluster analysis for shares
+for (model_name in names(stm_models)) {
+  # Extract the model
+  stm_model <- stm_models[[model_name]]
+  
+  # Get topic proportions
+  topic_proportions <- stm_model$theta
+  
+  # Convert to data frame
+  topic_df <- as.data.frame(topic_proportions)
+  
+  # Run K-means clustering
+  topic_name <- paste0("stm_meta_", str_extract(model_name, "[0-9]+"))
+  k_means_poster[[topic_name]] <- kmeans(topic_df, centers = K_means_poster)
+    
+}
+
+
+```
+
+
+## Cluster Visualizations
+
+Here we are creating visualizations of our clusters to clearly see how are cluster analysis is performing. To accomplish this, we must perform PCA to reduce our number of topic probailities to two variables so that we can easily graph the relationship.
+```{r, eval=FALSE}
+# Creating lists where we will store our visualization objects
+poster_visualizations <- list()
+
+# Creating visualizations for each cluster analysis of each STM
+for (model_name in names(stm_models)) {
+  # Extract the model
+  stm_model <- stm_models[[model_name]]
+  
+  # Get topic proportions
+  topic_proportions <- stm_model$theta
+
+  # Convert to data frame
+  topic_df <- as.data.frame(topic_proportions)
+
+  # Run PCA
+  pca_result <- prcomp(topic_df, center = TRUE, scale. = TRUE)
+
+  # Prepare PCA data
+  pca_data <- as.data.frame(pca_result$x[, 1:2])  # First two PCs
+
+  # Fitting cluster to PCA generated dimensions
+  pca_data$cluster <- factor(k_means_poster[[model_name]]$cluster)
+
+  
+  # Create visualization and store it to list
+  poster_visualizations[[model_name]] <- fviz_cluster(k_means_poster[[model_name]], data = pca_data[, 1:2], 
+             geom = "point", 
+             ellipse.type = "convex", 
+             ggtheme = theme_minimal()) +
+  labs(title = "K-means Clustering of Document-Topic Clusters",
+       x = "Principal Component 1",
+       y = "Principal Component 2")
+  
+}
+
+# Save the share visualizations to directory of your choice, just changes first part of paste
+for (plot in names(poster_visualizations)) {
+  graph <- poster_visualizations[[plot]]
+  ggsave(paste0("graphs/poster/", plot, "_cluster_analysis.jpeg"), plot = graph)
+  
+}
+
+rm(poster_visualizations)
+
+```
+
+
+# Automated KNN for each share STM
+
+```{r}
+performance_poster <- tibble(model = character(),
+                      trn_acc = numeric(),
+                      trn_roc = numeric(),
+                      trn_f = numeric())
+
+set.seed(12345)
+
+for (model_name in names(stm_models)) {
+  stm_model <- stm_models[[model_name]]
+  
+  # Get topic proportions
+  topic_df <- stm_model$theta
+
+  # Convert to data frame
+  topic_df <- as.data.frame(stm_model$theta)
+
+  k_mean <- kmeans(topic_df, centers = K_means_poster)
+  
+  topic_df$cluster <- k_mean$cluster
+
+  topics_df <- cbind(orig_num = comb_df$orig_num, topic_df)
+    
+  #cluster_temp_df <- left_join(topics_df, comb_df, by = "orig_num") %>% select(orig_num, cluster)
+    
+  cluster_temp_label_df <- left_join(labeled_df, topics_df, by = "orig_num") %>% 
+    select(poster, orig_num, cluster) %>%
+    filter(!is.na(cluster))
+
+  # Since we have a seperate test set that we will be using, our training data we just be our dataset here
+  poster_trn <- cluster_temp_label_df
+
+  # Creating 90-10 validation folds for hypertuning parameters
+  poster_folds <- vfold_cv(poster_trn)
+
+  knn_tune_grid <- expand_grid(neighbors = seq(5, 150, by = 1))
+
+  knn_tune_spec <- nearest_neighbor(neighbors = tune()) %>%
+    set_mode("classification") %>%
+    set_engine("kknn")
+
+  knn_rec <- recipe(poster ~ cluster, data = poster_trn) %>%
+#    step_impute_median(cluster) %>%
+    step_scale(cluster)
+
+  tune_wf <- workflow() %>%
+    add_recipe(knn_rec) %>%
+    add_model(knn_tune_spec)
+
+  tune_rs <- tune_grid(
+    tune_wf,
+    poster_folds,
+    grid = knn_tune_grid,
+    control = control_resamples(save_pred = TRUE),
+    metrics = metric_set(accuracy, roc_auc, f_meas)
+  )
+
+  knn_fit <- tune_rs %>%
+    select_by_pct_loss(metric = "f_meas", neighbors)
+
+  
+  performance_poster <- performance_poster %>%
+    bind_rows(tibble(model = model_name,
+                     trn_acc = (show_best(tune_rs, metric = "accuracy", n = 200) %>% 
+                                  filter(.config == knn_fit$.config) %>%   pull(as.numeric(mean))),
+                     trn_roc = (show_best(tune_rs, metric = "roc_auc", n = 200) %>% 
+                                  filter(.config == knn_fit$.config) %>% pull(as.numeric(mean))),
+                     trn_f = (show_best(tune_rs, metric = "f_meas", n = 200) %>% 
+                                  filter(.config == knn_fit$.config) %>% pull(as.numeric(mean)))))
+  
+  
+}
+
+
+performance_poster %>% arrange(desc(trn_f))
+
+```
+
+
+

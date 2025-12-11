@@ -1,0 +1,1069 @@
+---
+title: "purpose_binary_classifier"
+output: html_document
+date: "2024-08-09"
+---
+# Model Building for Purpose Prong
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(tidyverse)
+library(readxl)
+library(tidymodels)
+library(textrecipes)
+library(discrim)
+library(vip)
+library(randomForest)
+library(randomForestExplainer)
+
+source("function_library.R")
+```
+
+
+# Setup Parallel Processing
+```{r}
+cl <- parallel::makePSOCKcluster(parallel::detectCores(logical = FALSE))
+doParallel::registerDoParallel(cl)
+
+```
+
+
+# Read in Data
+
+```{r}
+df <- read_excel("data/STP_Facebook_Scrape_MachineLearning_TrainingPosts.xlsx") %>%
+  janitor::clean_names()
+
+vars_int <- c("message_and_link", "original_prong_1_purpose", "likes", "comments", "shares")
+
+df <- df |> 
+  select(all_of(vars_int)) |> 
+  rename(full_post = message_and_link,
+         purpose = original_prong_1_purpose)
+
+
+```
+
+# Preprocessing
+```{r}
+# Extracting domain/article and url info
+df <- df %>%
+  mutate(post_no_url = str_replace_all(full_post, "http[s]*:\\S+", "URL"))
+
+# Create a column containing all urls from post
+df <- df %>%
+  mutate(url = str_extract_all(full_post, "http[s]*:\\S+"))
+
+
+sum(is.na(df$url))
+# Posts that had no urls output this in the url column, so setting that to NA to make later transformations easier
+df$url[df$url == "character(0)"] <- NA
+
+
+# Creating a seperate column for each url since we had posts with multiple urls
+df <- df %>%
+  mutate(url = map(url, ~set_names(., paste0("", seq_along(.))))) %>%
+  unnest_wider(url, names_sep = "_")
+
+# Since we are going to apply a function across the url columns, we need to save the names to an object to act on
+url_columns <- grep("^url_", names(df), value = TRUE)
+
+# This function creates a domain information column for each url
+df <- create_domain_columns(df, url_columns)
+
+# This function creates a article title information column for each url
+df <- create_title_columns(df, url_columns)
+
+# This function creates a columns for all relevant information in each url
+df <- create_info_columns(df, url_columns)
+
+# Collapsing information down to a single string
+domain_cols <- grep("^domain_", names(df), value = TRUE)
+
+title_cols <- grep("^title_", names(df), value = TRUE)
+
+info_cols <- grep("^info_", names(df), value = TRUE)
+
+df <- unite(df, domains, all_of(domain_cols), sep = " ") %>%
+  unite(titles, all_of(title_cols), sep = " ") %>%
+  unite(infos, all_of(info_cols), sep = " ")
+
+# Saving post with url info to new column and domain/article
+df <- df %>%
+  mutate(post_comb = str_remove_all(full_post, "http[s]*:\\S+"))
+
+df$post_info <- paste(df$post_comb, df$infos, sep = " ")
+
+df$post_comb <- paste(df$post_comb, df$domains, sep = " ")
+df$post_comb <- paste(df$post_comb, df$titles, sep = " ")
+
+
+df_bi <- df %>%
+  mutate(purpose_simple = case_when(
+    str_detect(purpose, "[Ss]hare") ~ "Share",
+    str_detect(purpose, "[Rr]equest") ~ "Request"))
+
+sum(is.na(df_bi$purpose_simple))
+
+# For classification, we should factorize our variable as well as remove NA values
+df_2class <- df_bi %>%
+  filter(!is.na(purpose_simple)) %>%
+  mutate(purpose_simple = factor(purpose_simple, levels = c("Share", "Request")))
+
+```
+
+
+# Models using Full Post
+
+```{r}
+# Setting seed for reproducibility
+set.seed(12345)
+
+# Assigning data splits
+purpose_trn <- df_2class
+
+# Creating 90-10 validation folds for hypertuning parameters
+purpose_folds <- vfold_cv(purpose_trn)
+
+performance <- tibble(model = character(),
+                      trn_acc = numeric(),
+                      trn_roc = numeric(),
+                      trn_f = numeric())
+
+lasso_grid <- grid_regular(penalty(range = c(-4, 4)),
+                          max_tokens(range = c(1000, 5000)),
+                          mixture(range = c(0, 1)),
+                          levels = c(penalty = 20, max_tokens = 3, mixture = 6))
+
+rf_grid <- expand_grid(trees = c(500, 1000, 1500),
+                            mtry = c(10, 20, 30),
+                            max_tokens = c(250, 500))
+
+lasso_tune_spec <- logistic_reg(penalty = tune(), mixture = tune()) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+rf_spec <- rand_forest(trees = tune(), mtry = tune()) %>%
+  set_engine("ranger", importance = "permutation") %>%
+  set_mode("classification")
+
+```
+
+# Lasso models
+
+## full post
+Here we are fitting a Lasso model, which involves using a variety of hyperparameters to be tuned. This primarily includes regularizations, which will help lower the impactful of non-important features.
+```{r}
+# Fitting recipe for lasso model, with tuning on max tokens used and includes unigrams and bigrams
+purpose_rec_full <-
+  recipe(purpose_simple ~ full_post, data = purpose_trn) %>%
+  step_tokenize(full_post,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(full_post, max_tokens = tune()) %>%
+  step_tfidf(full_post)
+
+# Setting model with tuning on penalty (loss/cost function) and mixture (elastic net, shrinking coefficients that negatively affect model)
+
+tune_wf_full <- workflow() %>%
+  add_recipe(purpose_rec_full) %>%
+  add_model(lasso_tune_spec)
+
+tune_rs_full <- tune_grid(
+  tune_wf_full,
+  purpose_folds,
+  grid = lasso_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(tune_rs_full) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture, and number of tokens"
+  )
+
+lasso_full_fit <- tune_rs_full %>%
+  select_by_pct_loss(metric = "f_meas", -penalty)
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "glm_full",
+                   trn_acc = (show_best(tune_rs_full, metric = "accuracy", n = 100) %>% filter(.config == lasso_full_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs_full, metric = "roc_auc", n = 100) %>% filter(.config == lasso_full_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(tune_rs_full, metric = "f_meas", n = 100) %>% filter(.config == lasso_full_fit$.config) %>% pull(as.numeric(mean)))))
+)
+```
+
+
+## URL Replacement
+
+```{r}
+# Fitting recipe for lasso model, with tuning on max tokens used and includes unigrams and bigrams
+purpose_rec_url <-
+  recipe(purpose_simple ~ post_no_url, data = purpose_trn) %>%
+  step_tokenize(post_no_url,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(post_no_url, max_tokens = tune()) %>%
+  step_tfidf(post_no_url)
+
+# Setting model with tuning on penalty (loss/cost function) and mixture (elastic net, shrinking coefficients that negatively affect model)
+
+tune_wf_url <- workflow() %>%
+  add_recipe(purpose_rec_url) %>%
+  add_model(lasso_tune_spec)
+
+tune_rs_url <- tune_grid(
+  tune_wf_url,
+  purpose_folds,
+  grid = lasso_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(tune_rs_url) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture, and number of tokens"
+  )
+
+lasso_url_fit <- tune_rs_url %>%
+  select_by_pct_loss(metric = "f_meas", -penalty)
+
+```
+
+## Performance
+
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "glm_url",
+                   trn_acc = (show_best(tune_rs_url, metric = "accuracy", n = 100) %>% filter(.config == lasso_url_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs_url, metric = "roc_auc", n = 100) %>% filter(.config == lasso_url_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(tune_rs_url, metric = "f_meas", n = 100) %>% filter(.config == lasso_url_fit$.config) %>% pull(as.numeric(mean)))))
+)
+```
+
+## URL info 
+
+```{r}
+# Fitting recipe for lasso model, with tuning on max tokens used and includes unigrams and bigrams
+purpose_rec_info <-
+  recipe(purpose_simple ~ post_info, data = purpose_trn) %>%
+  step_tokenize(post_info,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(post_info, max_tokens = tune()) %>%
+  step_tfidf(post_info)
+
+# Setting model with tuning on penalty (loss/cost function) and mixture (elastic net, shrinking coefficients that negatively affect model)
+tune_wf_info <- workflow() %>%
+  add_recipe(purpose_rec_info) %>%
+  add_model(lasso_tune_spec)
+
+tune_rs_info <- tune_grid(
+  tune_wf_info,
+  purpose_folds,
+  grid = lasso_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(tune_rs_info) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture, and number of tokens"
+  )
+
+lasso_info_fit <- tune_rs_info %>%
+  select_by_pct_loss(metric = "f_meas", -penalty)
+
+```
+
+
+## Performance
+
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "glm_info",
+                   trn_acc = (show_best(tune_rs_info, metric = "accuracy", n = 100) %>% filter(.config == lasso_info_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs_info, metric = "roc_auc", n = 100) %>% filter(.config == lasso_info_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(tune_rs_info, metric = "f_meas", n = 100) %>% filter(.config == lasso_info_fit$.config) %>% pull(as.numeric(mean)))))
+)
+```
+
+
+## Domain/Article
+
+```{r}
+# Fitting recipe for lasso model, with tuning on max tokens used and includes unigrams and bigrams
+purpose_rec_comb <-
+  recipe(purpose_simple ~ post_comb, data = purpose_trn) %>%
+  step_tokenize(post_comb,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(post_comb, max_tokens = tune()) %>%
+  step_tfidf(post_comb)
+
+# Setting model with tuning on penalty (loss/cost function) and mixture (elastic net, shrinking coefficients that negatively affect model)
+tune_wf_comb <- workflow() %>%
+  add_recipe(purpose_rec_comb) %>%
+  add_model(lasso_tune_spec)
+
+tune_rs_comb <- tune_grid(
+  tune_wf_comb,
+  purpose_folds,
+  grid = lasso_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(tune_rs_comb) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture, and number of tokens"
+  )
+
+lasso_comb_fit <- tune_rs_comb %>%
+  select_by_pct_loss(metric = "f_meas", -penalty)
+
+```
+
+## Performance
+
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "glm_comb",
+                   trn_acc = (show_best(tune_rs_comb, metric = "accuracy", n = 100) %>% filter(.config == lasso_comb_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs_comb, metric = "roc_auc", n = 100) %>% filter(.config == lasso_comb_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(tune_rs_comb, metric = "f_meas", n = 100) %>% filter(.config == lasso_comb_fit$.config) %>% pull(as.numeric(mean)))))
+)
+```
+
+# Random forest
+
+## full post
+
+```{r}
+full_rf_wf <- workflow() %>%
+  add_recipe(purpose_rec_full) %>%
+  add_model(rf_spec)
+
+full_rf_rs <- tune_grid(
+  full_rf_wf,
+  purpose_folds,
+  grid = rf_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+rf_full_fit <- full_rf_rs %>%
+  select_by_pct_loss(metric = "f_meas", -mtry)
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "rf_full",
+                   trn_acc = (show_best(full_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_full_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(full_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_full_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(full_rf_rs, metric = "f_meas", n = 150) %>% filter(.config == rf_full_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+
+## Random Forest - url
+
+```{r}
+url_rf_wf <- workflow() %>%
+  add_recipe(purpose_rec_url) %>%
+  add_model(rf_spec)
+
+url_rf_rs <- tune_grid(
+  url_rf_wf,
+  purpose_folds,
+  grid = rf_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+rf_url_fit <- url_rf_rs %>%
+  select_by_pct_loss(metric = "f_meas", -mtry)
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "rf_url",
+                   trn_acc = (show_best(url_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_url_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(url_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_url_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(url_rf_rs, metric = "f_meas", n = 150) %>% filter(.config == rf_url_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+## Random Forest - info
+
+```{r}
+info_rf_wf <- workflow() %>%
+  add_recipe(purpose_rec_info) %>%
+  add_model(rf_spec)
+
+info_rf_rs <- tune_grid(
+  info_rf_wf,
+  purpose_folds,
+  grid = rf_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+rf_info_fit <- info_rf_rs %>%
+  select_by_pct_loss(metric = "f_meas", -mtry)
+
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "rf_info",
+                   trn_acc = (show_best(info_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_info_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(info_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_info_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(info_rf_rs, metric = "f_meas", n = 150) %>% filter(.config == rf_info_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+
+## Random Forest - comb
+
+```{r}
+comb_rf_wf <- workflow() %>%
+  add_recipe(purpose_rec_comb) %>%
+  add_model(rf_spec)
+
+comb_rf_rs <- tune_grid(
+  comb_rf_wf,
+  purpose_folds,
+  grid = rf_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+rf_comb_fit <- comb_rf_rs %>%
+  select_by_pct_loss(metric = "f_meas", -mtry)
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "rf_comb",
+                   trn_acc = (show_best(comb_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_comb_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(comb_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_comb_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(comb_rf_rs, metric = "f_meas", n = 150) %>% filter(.config == rf_comb_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+
+# Assessment of Performance in Test
+
+```{r, eval=FALSE}
+# Best RF
+best_model <- finalize_workflow(full_rf_wf, rf_full_fit)
+
+best_fit <- last_fit(best_model, purpose_split)
+
+collect_metrics(best_fit)
+
+(final_perf <- tibble(model = "best_rf",
+                    trn_acc = (show_best(full_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_full_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(url_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_full_fit$.config) %>% pull(as.numeric(mean))),
+                   test_acc = (collect_metrics(best_fit) %>% filter(.metric == "accuracy") %>% pull(.estimate)),
+                   test_roc = (collect_metrics(best_fit) %>% filter(.metric == "roc_auc") %>% pull(.estimate)))
+)
+
+```
+
+
+# Further assessment of Test Performance
+
+```{r, eval=FALSE}
+
+# Confusion matrix that highlights Specificity and Sensitivity of our model
+collect_predictions(best_fit) %>%
+  conf_mat(truth = purpose_simple, estimate = .pred_class) %>%
+  autoplot(type = "heatmap")
+
+# ROC curve of Share predictions
+collect_predictions(best_fit) %>%
+  roc_curve(truth = purpose_simple, .pred_Share) %>%
+  autoplot() +
+  labs(
+    color = NULL,
+    title = "ROC curve for Share Posts",
+    subtitle = "With final tuned lasso regularized classifier on test set"
+  )
+
+# ROC curve of Request Predictions
+collect_predictions(best_fit) %>%
+  roc_curve(truth = purpose_simple, .pred_Request) %>%
+  autoplot() +
+  labs(
+    color = NULL,
+    title = "ROC curve for Request Posts",
+    subtitle = "With final tuned lasso regularized classifier on test set"
+  )
+
+```
+
+
+
+# Feature Importance for Best RF Model
+```{r, eval=FALSE}
+# Here we are extracting the features of our best model
+purpose_rf_imp <- extract_fit_parsnip(best_fit$.workflow[[1]]) %>%
+  vip::vi()
+
+# Graph detailing the most import unigram and bigrams for model predictions
+purpose_rf_imp %>%
+  mutate(
+    Sign = case_when(Importance > 0 ~ "More Important",
+                     Importance <= 0 ~ "Less important"),
+    Importance = abs(Importance),
+    Variable = str_remove_all(Variable, "tfidf_full_post_")
+  ) %>%
+  group_by(Sign) %>%
+  top_n(20, Importance) %>%
+  ungroup %>%
+  ggplot(aes(x = Importance,
+             y = fct_reorder(Variable, Importance),
+             fill = Sign)) +
+  geom_col(show.legend = FALSE) +
+  scale_x_continuous(expand = c(0,0)) +
+  facet_wrap(~Sign, scales = "free") +
+  labs(
+    y = NULL,
+    title = "Variable importance for predicting Sharing vs. Requesting Information",
+    subtitle = "This shows which tokens are more/less important for deciding a post's label"
+  )
+
+```
+
+
+# Feature Importance for best Lasso Model
+
+```{r, eval=FALSE}
+
+best_lasso <- finalize_workflow(tune_wf_full, lasso_full_fit)
+
+best_lasso_fit <- last_fit(best_lasso, purpose_split)
+
+
+(final_perf <- final_perf %>%
+    bind_rows(tibble(model = "best_lasso",
+                    trn_acc = (show_best(tune_rs_full, metric = "accuracy", n = 150) %>% filter(.config == lasso_full_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs_full, metric = "roc_auc", n = 150) %>% filter(.config == lasso_full_fit$.config) %>% pull(as.numeric(mean))),
+                   test_acc = (collect_metrics(best_lasso_fit) %>% filter(.metric == "accuracy") %>% pull(.estimate)),
+                   test_roc = (collect_metrics(best_lasso_fit) %>% filter(.metric == "roc_auc") %>% pull(.estimate))))
+)
+
+
+# Here we are extracting the features of our best model
+purpose_lasso_imp <- extract_fit_parsnip(best_lasso_fit$.workflow[[1]]) %>%
+  vip::vi(lambda = best_lasso_fit$penalty)
+
+# Graph detailing the most import unigram and bigrams for model predictions
+purpose_lasso_imp %>%
+  mutate(
+    Sign = case_when(Sign == "POS" ~ "More about Request",
+                     Sign == "NEG" ~ "More about Share"),
+    Importance = abs(Importance),
+    Variable = str_remove_all(Variable, "tfidf_full_post_")
+  ) %>%
+  group_by(Sign) %>%
+  top_n(20, Importance) %>%
+  ungroup %>%
+  ggplot(aes(x = Importance,
+             y = fct_reorder(Variable, Importance),
+             fill = Sign)) +
+  geom_col(show.legend = FALSE) +
+  scale_x_continuous(expand = c(0,0)) +
+  facet_wrap(~Sign, scales = "free") +
+  labs(
+    y = NULL,
+    title = "Variable importance for predicting Sharing vs. Requesting Information",
+    subtitle = "These features (tokens) are the most important in predicting whether a post is Requesting or Sharing information"
+  )
+
+
+```
+
+
+
+## Testing More Configs - Including Covariates
+
+# Lasso models
+
+## full post
+Here we are fitting a Lasso model, which involves using a variety of hyperparameters to be tuned. This primarily includes regularizations, which will help lower the impactful of non-important features.
+```{r}
+# Fitting recipe for lasso model, with tuning on max tokens used and includes unigrams and bigrams
+purpose_rec_more_full <-
+  recipe(purpose_simple ~ full_post + likes + shares + comments, data = purpose_trn) %>%
+  step_tokenize(full_post,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(full_post, max_tokens = tune()) %>%
+  step_tfidf(full_post) %>%
+  step_normalize(all_predictors())
+
+# Setting model with tuning on penalty (loss/cost function) and mixture (elastic net, shrinking coefficients that negatively affect model)
+
+tune_wf_more_full <- workflow() %>%
+  add_recipe(purpose_rec_more_full) %>%
+  add_model(lasso_tune_spec)
+
+tune_rs_more_full <- tune_grid(
+  tune_wf_more_full,
+  purpose_folds,
+  grid = lasso_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(tune_rs_more_full) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture, and number of tokens"
+  )
+
+lasso_more_full_fit <- tune_rs_more_full %>%
+  select_by_pct_loss(metric = "f_meas", -penalty)
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "glm_full_more",
+                   trn_acc = (show_best(tune_rs_more_full, metric = "accuracy", n = 100) %>% filter(.config == lasso_more_full_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs_more_full, metric = "roc_auc", n = 100) %>% filter(.config == lasso_more_full_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(tune_rs_more_full, metric = "f_meas", n = 100) %>% filter(.config == lasso_more_full_fit$.config) %>% pull(as.numeric(mean)))))
+)
+```
+
+
+## URL Replacement
+
+```{r}
+# Fitting recipe for lasso model, with tuning on max tokens used and includes unigrams and bigrams
+purpose_rec_more_url <-
+  recipe(purpose_simple ~ post_no_url + likes + comments + shares, data = purpose_trn) %>%
+  step_tokenize(post_no_url,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(post_no_url, max_tokens = tune()) %>%
+  step_tfidf(post_no_url) 
+
+# Setting model with tuning on penalty (loss/cost function) and mixture (elastic net, shrinking coefficients that negatively affect model)
+
+tune_wf_more_url <- workflow() %>%
+  add_recipe(purpose_rec_more_url) %>%
+  add_model(lasso_tune_spec)
+
+tune_rs_more_url <- tune_grid(
+  tune_wf_more_url,
+  purpose_folds,
+  grid = lasso_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(tune_rs_more_url) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture, and number of tokens"
+  )
+
+lasso_more_url_fit <- tune_rs_more_url %>%
+  select_by_pct_loss(metric = "f_meas", -penalty)
+
+```
+
+## Performance
+
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "glm_url_more",
+                   trn_acc = (show_best(tune_rs_more_url, metric = "accuracy", n = 100) %>% filter(.config == lasso_more_url_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs_more_url, metric = "roc_auc", n = 100) %>% filter(.config == lasso_more_url_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(tune_rs_more_url, metric = "f_meas", n = 100) %>% filter(.config == lasso_more_url_fit$.config) %>% pull(as.numeric(mean)))))
+)
+```
+
+## URL info 
+
+```{r}
+# Fitting recipe for lasso model, with tuning on max tokens used and includes unigrams and bigrams
+purpose_rec_more_info <-
+  recipe(purpose_simple ~ post_info + likes + comments + shares, data = purpose_trn) %>%
+  step_tokenize(post_info,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(post_info, max_tokens = tune()) %>%
+  step_tfidf(post_info)
+
+# Setting model with tuning on penalty (loss/cost function) and mixture (elastic net, shrinking coefficients that negatively affect model)
+tune_wf_more_info <- workflow() %>%
+  add_recipe(purpose_rec_more_info) %>%
+  add_model(lasso_tune_spec)
+
+tune_rs_more_info <- tune_grid(
+  tune_wf_more_info,
+  purpose_folds,
+  grid = lasso_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(tune_rs_more_info) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture, and number of tokens"
+  )
+
+lasso_more_info_fit <- tune_rs_more_info %>%
+  select_by_pct_loss(metric = "f_meas", -penalty)
+
+```
+
+
+## Performance
+
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "glm_info_more",
+                   trn_acc = (show_best(tune_rs_more_info, metric = "accuracy", n = 100) %>% filter(.config == lasso_more_info_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs_more_info, metric = "roc_auc", n = 100) %>% filter(.config == lasso_more_info_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(tune_rs_more_info, metric = "f_meas", n = 100) %>% filter(.config == lasso_more_info_fit$.config) %>% pull(as.numeric(mean)))))
+)
+```
+
+
+## Domain/Article
+
+```{r}
+# Fitting recipe for lasso model, with tuning on max tokens used and includes unigrams and bigrams
+purpose_rec_more_comb <-
+  recipe(purpose_simple ~ post_comb + likes + comments + shares, data = purpose_trn) %>%
+  step_tokenize(post_comb,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(post_comb, max_tokens = tune()) %>%
+  step_tfidf(post_comb) 
+
+# Setting model with tuning on penalty (loss/cost function) and mixture (elastic net, shrinking coefficients that negatively affect model)
+tune_wf_more_comb <- workflow() %>%
+  add_recipe(purpose_rec_more_comb) %>%
+  add_model(lasso_tune_spec)
+
+tune_rs_more_comb <- tune_grid(
+  tune_wf_more_comb,
+  purpose_folds,
+  grid = lasso_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(tune_rs_more_comb) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture, and number of tokens"
+  )
+
+lasso_more_comb_fit <- tune_rs_more_comb %>%
+  select_by_pct_loss(metric = "f_meas", -penalty)
+
+```
+
+## Performance
+
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "glm_comb_more",
+                   trn_acc = (show_best(tune_rs_more_comb, metric = "accuracy", n = 100) %>% filter(.config == lasso_more_comb_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(tune_rs_more_comb, metric = "roc_auc", n = 100) %>% filter(.config == lasso_more_comb_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(tune_rs_more_comb, metric = "f_meas", n = 100) %>% filter(.config == lasso_more_comb_fit$.config) %>% pull(as.numeric(mean)))))
+)
+```
+
+# Random forest
+
+## full post
+
+```{r}
+full_more_rf_wf <- workflow() %>%
+  add_recipe(purpose_rec_more_full) %>%
+  add_model(rf_spec)
+
+full_more_rf_rs <- tune_grid(
+  full_more_rf_wf,
+  purpose_folds,
+  grid = rf_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+rf_full_more_fit <- full_more_rf_rs %>%
+  select_by_pct_loss(metric = "f_meas", -mtry)
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "rf_full_more",
+                   trn_acc = (show_best(full_more_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_full_more_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(full_more_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_full_more_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(full_more_rf_rs, metric = "f_meas", n = 150) %>% filter(.config == rf_full_more_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+
+## Random Forest - url
+
+```{r}
+url_more_rf_wf <- workflow() %>%
+  add_recipe(purpose_rec_more_url) %>%
+  add_model(rf_spec)
+
+url_more_rf_rs <- tune_grid(
+  url_more_rf_wf,
+  purpose_folds,
+  grid = rf_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+rf_url_more_fit <- url_more_rf_rs %>%
+  select_by_pct_loss(metric = "f_meas", -mtry)
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "rf_url_more",
+                   trn_acc = (show_best(url_more_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_url_more_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(url_more_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_url_more_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(url_more_rf_rs, metric = "f_meas", n = 150) %>% filter(.config == rf_url_more_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+## Random Forest - info
+
+```{r}
+info_more_rf_wf <- workflow() %>%
+  add_recipe(purpose_rec_more_info) %>%
+  add_model(rf_spec)
+
+info_more_rf_rs <- tune_grid(
+  info_more_rf_wf,
+  purpose_folds,
+  grid = rf_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+rf_more_info_fit <- info_more_rf_rs %>%
+  select_by_pct_loss(metric = "f_meas", -mtry)
+
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "rf_info_more",
+                   trn_acc = (show_best(info_more_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_more_info_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(info_more_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_more_info_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(info_more_rf_rs, metric = "f_meas", n = 150) %>% filter(.config == rf_more_info_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+
+## Random Forest - comb
+
+```{r}
+comb_more_rf_wf <- workflow() %>%
+  add_recipe(purpose_rec_more_comb) %>%
+  add_model(rf_spec)
+
+comb_more_rf_rs <- tune_grid(
+  comb_more_rf_wf,
+  purpose_folds,
+  grid = rf_grid,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc, f_meas)
+)
+
+rf_comb_more_fit <- comb_more_rf_rs %>%
+  select_by_pct_loss(metric = "f_meas", -mtry)
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "rf_comb_more",
+                   trn_acc = (show_best(comb_more_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_comb_more_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(comb_more_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_comb_more_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_f = (show_best(comb_more_rf_rs, metric = "f_meas", n = 150) %>% filter(.config == rf_comb_more_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+
+# Model Performance
+```{r}
+performance %>%
+  arrange(desc(trn_f))
+```
+
+
+
+## Further Assessment in Test
+```{r, eval=FALSE}
+
+best_more <- finalize_workflow(full_more_rf_wf, rf_full_more_fit)
+
+best_more_fit <- last_fit(best_more, purpose_split)
+
+
+(final_perf <- final_perf %>%
+    bind_rows(tibble(model = "best_more",
+                    trn_acc = (show_best(full_more_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_full_more_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(full_more_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_full_more_fit$.config) %>% pull(as.numeric(mean))),
+                   test_acc = (collect_metrics(best_more_fit) %>% filter(.metric == "accuracy") %>% pull(.estimate)),
+                   test_roc = (collect_metrics(best_more_fit) %>% filter(.metric == "roc_auc") %>% pull(.estimate))))
+)
+
+
+```
+
+
+# Visualizations
+
+```{r}
+set.seed(12345)
+# Here we are extracting the features of our best model
+purpose_split <- initial_split(purpose_trn)
+
+rf_best_wf <- finalize_workflow(full_more_rf_wf, rf_full_more_fit)
+
+rf_best_fit <- last_fit(rf_best_wf, purpose_split)
+
+purpose_rf_imp <- extract_fit_parsnip(rf_best_fit$.workflow[[1]]) %>%
+  vip::vi()
+
+# Graph detailing the most import unigram and bigrams for model predictions
+purpose_rf_imp %>%
+  mutate(
+    Sign = case_when(Importance > 0 ~ "More Important",
+                     Importance <= 0 ~ "Less important"),
+    Importance = abs(Importance),
+    Variable = str_remove_all(Variable, "tfidf_full_post_")
+  ) %>%
+  group_by(Sign) %>%
+  top_n(20, Importance) %>%
+  ungroup %>%
+  ggplot(aes(x = Importance,
+             y = fct_reorder(Variable, Importance),
+             fill = Sign)) +
+  geom_col(show.legend = FALSE) +
+  scale_x_continuous(expand = c(0,0)) +
+  facet_wrap(~Sign, scales = "free") +
+  labs(
+    y = NULL,
+    title = "Variable importance for predicting Sharing vs. Requesting Information",
+    subtitle = "This shows which tokens are more/less important for deciding a post's label"
+  )
+
+
+
+```
+
+# Feature Importance for best Lasso Model
+
+```{r, eval=FALSE}
+set.seed(12345)
+best_lasso <- finalize_workflow(tune_wf_full, lasso_full_fit)
+
+purpose_split <- initial_split(df_2class)
+
+best_lasso_fit <- last_fit(best_lasso, purpose_split)
+
+# Here we are extracting the features of our best model
+purpose_lasso_imp <- extract_fit_parsnip(best_lasso_fit$.workflow[[1]]) %>%
+  vip::vi(lambda = best_lasso_fit$penalty)
+
+# Graph detailing the most import unigram and bigrams for model predictions
+purpose_lasso_imp %>%
+  mutate(
+    Sign = case_when(Sign == "POS" ~ "More about Request",
+                     Sign == "NEG" ~ "More about Share"),
+    Importance = abs(Importance),
+    Variable = str_remove_all(Variable, "tfidf_full_post_")
+  ) %>%
+  group_by(Sign) %>%
+  top_n(10, Importance) %>%
+  ungroup %>%
+  ggplot(aes(x = Importance,
+             y = fct_reorder(Variable, Importance),
+             fill = Sign)) +
+  geom_col(show.legend = FALSE) +
+  scale_x_continuous(expand = c(0,0)) +
+  facet_wrap(~Sign, scales = "free") +
+  labs(
+    y = NULL,
+    title = "Variable importance for predicting Sharing vs. Requesting Information"
+  ) +
+  theme(
+    plot.title = element_text(hjust = 0.5, size = 14),
+    axis.text.y = element_text(size = 12)
+  )
+
+
+```
+
+
+
+
+
+
+
+
+
+
+
+

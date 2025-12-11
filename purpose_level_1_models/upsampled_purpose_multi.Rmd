@@ -1,0 +1,513 @@
+---
+title: "upsampled_purpose_multi"
+output: html_document
+date: "2024-08-29"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(readxl)
+library(tidymodels)
+library(textrecipes)
+library(themis)
+
+source("function_library.R")
+```
+
+# Reading in Data
+
+```{r}
+df <- read_excel("data/STP_Facebook_Scrape_MachineLearning_TrainingPosts.xlsx") %>%
+  janitor::clean_names()
+
+df <- df %>%
+  select(original_number_for_this_post, random_number_for_this_post, message_and_link, original_prong_1_purpose)
+
+df2 <- read_excel("data/STP_Facebook_Scrape_MachineLearning_UpSamplingMockPosts.xlsx") %>%
+  janitor::clean_names()
+
+df2 <- df2 %>% filter(str_detect(random_number_for_this_post, "Mock"))
+
+df_comb <- rbind(df, df2)
+
+
+df_comb <- df_comb |> 
+  rename(orig_num = original_number_for_this_post,
+         rand_num = random_number_for_this_post,
+         full_post = message_and_link,
+         purpose = original_prong_1_purpose)
+
+df_comb <- df_comb %>% select(full_post, purpose)
+
+```
+
+# Preprocessing
+```{r}
+df_pur <- df_comb %>%
+  mutate(post_no_url = str_replace_all(full_post, "http[s]*:\\S+", "URL"))
+
+# Extracting domain/article and url info
+
+# Create a column containing all urls from post
+df_conc <- df_pur %>%
+  mutate(url = str_extract_all(full_post, "http[s]*:\\S+"))
+
+# Posts that had no urls output this in the url column, so setting that to NA to make later transformations easier
+df_conc <- df_conc %>%
+  mutate(url = na_if(as.character(url), "character(0)"))
+
+# Creating a seperate column for each url since we had posts with multiple urls
+df_conc <- df_conc %>%
+  mutate(url = map(url, ~set_names(., paste0("", seq_along(.))))) %>%
+  unnest_wider(url, names_sep = "_")
+
+# Since we are going to apply a function across the url columns, we need to save the names to an object to act on
+url_columns <- grep("^url_", names(df_conc), value = TRUE)
+
+# This function creates a domain information column for each url
+df_conc <- create_domain_columns(df_conc, url_columns)
+
+# This function creates a article title information column for each url
+df_conc <- create_title_columns(df_conc, url_columns)
+
+# This function creates a columns for all relevant information in each url
+df_conc <- create_info_columns(df_conc, url_columns)
+
+# Collapsing information down to a single string
+domain_cols <- grep("^domain_", names(df_conc), value = TRUE)
+
+title_cols <- grep("^title_", names(df_conc), value = TRUE)
+
+info_cols <- grep("^info_", names(df_conc), value = TRUE)
+
+df_conc <- unite(df_conc, domains, all_of(domain_cols), sep = " ") %>%
+  unite(titles, all_of(title_cols), sep = " ") %>%
+  unite(infos, all_of(info_cols), sep = " ")
+
+# Saving post with url info to new column and domain/article
+df_conc <- df_conc %>%
+  mutate(post_comb = str_remove_all(full_post, "http[s]*:\\S+"))
+
+df_conc$post_info <- paste(df_conc$post_comb, df_conc$infos, sep = " ")
+
+df_conc$post_comb <- paste(df_conc$post_comb, df_conc$domains, sep = " ")
+df_conc$post_comb <- paste(df_conc$post_comb, df_conc$titles, sep = " ")
+
+
+df_pur <- df_conc %>%
+  filter(!str_detect(purpose, "Uncodable")) %>%
+  mutate(purpose = factor(purpose, levels = c("Shares advice", "Shares event information", "Shares materials", "Shares personal information", "Shares professional information", "Shares research", "Shares STP-specific information", "Requests materials", "Requests advice", "Requests collaboration", "Requests research", "Requests commiseration")))
+
+sum(is.na(df_pur$purpose))
+```
+
+
+# Setting up splits
+```{r}
+set.seed(12345)
+
+multi_split <- initial_split(df_pur, strata = purpose, prop = 4/5)
+
+multi_trn <- training(multi_split)
+multi_test <- testing(multi_split)
+
+performance <- tibble(model = character(),
+                      trn_acc = numeric(),
+                      trn_roc = numeric())
+
+lasso_tune <- grid_regular(penalty(range = c(-4, 4)),
+                          max_tokens(range = c(500, 1000)),
+                          mixture(range = c(0, 1)),
+                          levels = c(penalty = 20, max_tokens = 3, mixture = 6))
+
+```
+
+
+```{r}
+# Something very important to note here, since some of our classes are so low in frequency, they didn't make it into the test set
+multi_trn %>%
+  count(purpose, sort = TRUE) %>%
+  select(n, purpose)
+
+```
+
+# Building multiclass Models
+
+```{r}
+multi_folds <- vfold_cv(multi_trn, v = 10)
+
+multi_full_rec <- recipe(purpose ~ full_post, data = multi_trn) %>%
+  step_tokenize(full_post,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(full_post, max_tokens = tune()) %>%
+  step_tfidf(full_post) %>%
+  themis::step_upsample(purpose, over_ratio = 0.5)
+
+```
+
+# Lasso
+
+## full_post
+```{r}
+multi_full_lasso_spec <- multinom_reg(penalty = tune(), mixture = tune()) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+full_lasso_wf <- workflow() %>%
+  add_recipe(multi_full_rec) %>%
+  add_model(multi_full_lasso_spec)
+
+full_lasso_rs <- tune_grid(
+  full_lasso_wf,
+  multi_folds,
+  grid = lasso_tune,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(full_lasso_rs) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture, and number of tokens"
+  )
+
+
+lasso_full_fit <- full_lasso_rs %>%
+  select_by_pct_loss(metric = "accuracy", -penalty)
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "lasso_full",
+                   trn_acc = (show_best(full_lasso_rs, metric = "accuracy", n = 100) %>% filter(.config == lasso_full_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(full_lasso_rs, metric = "roc_auc", n = 100) %>% filter(.config == lasso_full_fit$.config) %>% pull(as.numeric(mean)))))
+)
+```
+
+## url replacement
+```{r}
+multi_url_rec <- recipe(purpose ~ post_no_url, data = multi_trn) %>%
+  step_tokenize(post_no_url,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(post_no_url, max_tokens = tune()) %>%
+  step_tfidf(post_no_url) %>%
+  themis::step_upsample(purpose, over_ratio = 0.5)
+
+multi_url_lasso_spec <- multinom_reg(penalty = tune(), mixture = tune()) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+url_lasso_wf <- workflow() %>%
+  add_recipe(multi_url_rec) %>%
+  add_model(multi_url_lasso_spec)
+
+
+url_lasso_rs <- tune_grid(
+  url_lasso_wf,
+  multi_folds,
+  grid = lasso_tune,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(url_lasso_rs) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture, and number of tokens"
+  )
+
+lasso_url_fit <- url_lasso_rs %>%
+  select_by_pct_loss(metric = "accuracy", -penalty)
+
+```
+
+## Performance
+
+```{r}
+(performance <- bind_rows(performance, tibble(model = "lasso_url",
+                   trn_acc = (show_best(url_lasso_rs, metric = "accuracy", n = 100) %>% filter(.config == lasso_url_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(url_lasso_rs, metric = "roc_auc", n = 100) %>% filter(.config == lasso_url_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+
+## URL all info
+
+```{r}
+multi_info_rec <- recipe(purpose ~ post_info, data = multi_trn) %>%
+  step_tokenize(post_info,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(post_info, max_tokens = tune()) %>%
+  step_tfidf(post_info) %>%
+  step_upsample(purpose, over_ratio = 0.5)
+
+multi_info_lasso_spec <- multinom_reg(penalty = tune(), mixture = tune()) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+info_lasso_wf <- workflow() %>%
+  add_recipe(multi_info_rec) %>%
+  add_model(multi_info_lasso_spec)
+
+info_lasso_rs <- tune_grid(
+  info_lasso_wf,
+  multi_folds,
+  grid = lasso_tune,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(info_lasso_rs) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture, and number of tokens"
+  )
+
+
+lasso_info_fit <- info_lasso_rs %>%
+  select_by_pct_loss(metric = "accuracy", -penalty)
+
+```
+
+## Performance
+
+```{r}
+(performance <- bind_rows(performance, tibble(model = "lasso_info",
+                   trn_acc = (show_best(info_lasso_rs, metric = "accuracy", n = 100) %>% filter(.config == lasso_info_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(info_lasso_rs, metric = "roc_auc", n = 100) %>% filter(.config == lasso_info_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+
+## domain/article (comb)
+
+```{r}
+multi_comb_rec <- recipe(purpose ~ post_comb, data = multi_trn) %>%
+  step_tokenize(post_comb,
+                engine = "tokenizers", token = "ngrams",
+                options = list(n = 2, n_min = 1)) %>%
+  step_tokenfilter(post_comb, max_tokens = tune()) %>%
+  step_tfidf(post_comb) %>%
+  step_upsample(purpose, over_ratio = 0.5)
+
+multi_comb_lasso_spec <- multinom_reg(penalty = tune(), mixture = tune()) %>%
+  set_mode("classification") %>%
+  set_engine("glmnet")
+
+comb_lasso_wf <- workflow() %>%
+  add_recipe(multi_comb_rec) %>%
+  add_model(multi_comb_lasso_spec)
+
+comb_lasso_rs <- tune_grid(
+  comb_lasso_wf,
+  multi_folds,
+  grid = lasso_tune,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc)
+)
+
+# Checking that we tested a wide enough range of hyperparameters
+autoplot(comb_lasso_rs) +
+  labs(
+    color = "Mixture",
+    title = "Model performance across penalties, mixture, and number of tokens"
+  )
+
+
+lasso_comb_fit <- comb_lasso_rs %>%
+  select_by_pct_loss(metric = "accuracy", -penalty)
+
+
+
+```
+
+## Performance
+
+```{r}
+(performance <- bind_rows(performance, tibble(model = "lasso_comb",
+                   trn_acc = show_best(comb_lasso_rs, metric = "accuracy", n = 150) %>% filter(.config == lasso_comb_fit$.config) %>% pull(as.numeric(mean)),
+                   trn_roc = show_best(comb_lasso_rs, metric = "roc_auc", n = 150) %>% filter(.config == lasso_comb_fit$.config) %>% pull(as.numeric(mean))))
+)
+
+```
+
+
+# Random Forest
+
+```{r}
+rf_tune <- expand_grid(trees = c(500, 1000, 1500, 2000),
+                            mtry = c(10, 20, 25),
+                            max_tokens = c(500, 750, 1000))
+```
+
+
+## full post
+
+```{r}
+multi_full_rf_spec <- rand_forest(trees = tune(), mtry = tune()) %>%
+  set_engine("ranger") %>%
+  set_mode("classification")
+
+full_rf_wf <- workflow() %>%
+  add_recipe(multi_full_rec) %>%
+  add_model(multi_full_rf_spec)
+
+full_rf_rs <- tune_grid(
+  full_rf_wf,
+  multi_folds,
+  grid = rf_tune,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc)
+)
+
+rf_full_fit <- full_rf_rs %>%
+  select_by_pct_loss(metric = "accuracy", -mtry)
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "rf_full",
+                   trn_acc = (show_best(full_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_full_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(full_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_full_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+## URL Replacement
+
+```{r}
+multi_url_rf_spec <- rand_forest(trees = tune(), mtry = tune()) %>%
+  set_engine("ranger") %>%
+  set_mode("classification")
+
+url_rf_wf <- workflow() %>%
+  add_recipe(multi_url_rec) %>%
+  add_model(multi_url_rf_spec)
+
+url_rf_rs <- tune_grid(
+  url_rf_wf,
+  multi_folds,
+  grid = rf_tune,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc)
+)
+
+rf_url_fit <- url_rf_rs %>%
+  select_by_pct_loss(metric = "accuracy", -mtry)
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "rf_url",
+                   trn_acc = (show_best(url_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_url_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(url_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_url_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+## URL info
+
+```{r}
+multi_info_rf_spec <- rand_forest(trees = tune(), mtry = tune()) %>%
+  set_engine("ranger") %>%
+  set_mode("classification")
+
+info_rf_wf <- workflow() %>%
+  add_recipe(multi_info_rec) %>%
+  add_model(multi_info_rf_spec)
+
+info_rf_rs <- tune_grid(
+  info_rf_wf,
+  multi_folds,
+  grid = rf_tune,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc)
+)
+
+rf_info_fit <- info_rf_rs %>%
+  select_by_pct_loss(metric = "accuracy", -mtry)
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "rf_info",
+                   trn_acc = (show_best(info_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_info_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(info_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_info_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+
+## Article/Domain
+
+```{r}
+multi_comb_rf_spec <- rand_forest(trees = tune(), mtry = tune()) %>%
+  set_engine("ranger") %>%
+  set_mode("classification")
+
+comb_rf_wf <- workflow() %>%
+  add_recipe(multi_comb_rec) %>%
+  add_model(multi_comb_rf_spec)
+
+comb_rf_rs <- tune_grid(
+  comb_rf_wf,
+  multi_folds,
+  grid = rf_tune,
+  control = control_resamples(save_pred = TRUE),
+  metrics = metric_set(accuracy, roc_auc)
+)
+
+rf_comb_fit <- comb_rf_rs %>%
+  select_by_pct_loss(metric = "accuracy", -mtry)
+
+```
+
+## Performance
+```{r}
+(performance <- performance %>%
+  bind_rows(tibble(model = "rf_comb",
+                   trn_acc = (show_best(comb_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_comb_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(comb_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_comb_fit$.config) %>% pull(as.numeric(mean)))))
+)
+
+```
+
+
+## Assessing best model performance in Test
+
+```{r}
+best_model <- finalize_workflow(url_rf_wf, rf_url_fit)
+
+best_fit <- last_fit(best_model, multi_split)
+
+collect_metrics(best_fit)
+
+(final_perf <- tibble(model = "best_fit",
+                    trn_acc = (show_best(url_rf_rs, metric = "accuracy", n = 150) %>% filter(.config == rf_url_fit$.config) %>% pull(as.numeric(mean))),
+                   trn_roc = (show_best(url_rf_rs, metric = "roc_auc", n = 150) %>% filter(.config == rf_url_fit$.config) %>% pull(as.numeric(mean))),
+                   test_acc = (collect_metrics(best_fit) %>% filter(.metric == "accuracy") %>% pull(.estimate)),
+                   test_roc = (collect_metrics(best_fit) %>% filter(.metric == "roc_auc") %>% pull(.estimate)))
+)
+```
+
+
+
+
+

@@ -1,0 +1,90 @@
+---
+title: "Untitled"
+output: html_document
+date: "2024-07-29"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(tidyverse)
+library(readxl)
+
+
+```
+
+
+```{r}
+df <- read_excel("STP_Facebook_Scrape_MachineLearning_TrainingPosts.xlsx", sheet = "Training Codes") |> janitor::clean_names()
+
+vars_int <- c("original_number_for_this_post", "random_number_for_this_post", "message_and_link", "original_prong_1_purpose", "coding_explanation_purpose", "original_prong_2_discipline", "coding_explanation_discipline", "original_prong_3_identity_of_poster", "coding_explanation_poster")
+
+df <- df |> 
+  select(all_of(vars_int)) |> 
+  rename(orig_num = original_number_for_this_post,
+         rand_num = random_number_for_this_post,
+         full_post = message_and_link,
+         purpose = original_prong_1_purpose,
+         purpose_exp = coding_explanation_purpose,
+         disc = original_prong_2_discipline,
+         disc_exp = coding_explanation_discipline,
+         identity = original_prong_3_identity_of_poster,
+         identity_exp = coding_explanation_poster)
+
+df |> 
+  count(purpose) |> 
+  mutate(prop = round(n/sum(n), 3)) |> 
+  arrange(desc(n))
+
+df |> 
+  count(purpose) |> 
+  mutate(prop = round(n/sum(n), 3)) |> 
+  arrange(desc(n)) |> 
+  ggplot(aes(x = reorder(purpose, -n), y = n)) +
+    geom_bar(stat = "identity") +
+    scale_x_discrete(guide = guide_axis(angle = 50)) +
+    labs(title = "Frequency of Purpose Codings",
+         x = "Purpose",
+         y = "Frequency") +
+  theme_bw()
+  
+df |> 
+  summarize(requests = sum(str_detect(purpose, "Requests")),
+            shares = sum(str_detect(purpose, "Shares")))
+  
+
+table(df$disc)
+
+table(df$identity)
+```
+
+
+```{r}
+df_req <- df |> 
+  filter(str_detect(purpose, "Requests"))
+
+df_share <- df |> 
+  filter(str_detect(purpose, "Shares"))
+
+sum(is.na(df_share))
+```
+
+```{r}
+head(df$full_post)
+
+# removing url from text
+df <- df |> mutate(post_no_url = str_remove_all(full_post, "http\\S+"))
+
+df2 <- df
+
+df2 <- df2 |>  mutate(full_post = str_remove_all(full_post, "http\\S+"))
+rm(df2)
+
+head(df2$full_post)
+```
+
+```{r}
+table(df$disc)
+
+```
+
